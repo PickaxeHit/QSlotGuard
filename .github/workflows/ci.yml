@@ -1,0 +1,15 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig version
+      - run: zig build test -Doptimize=ReleaseSafe
+      - run: zig build -Doptimize=ReleaseSafe
+      - run: ./zig-out/bin/qsg --help
+      - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe

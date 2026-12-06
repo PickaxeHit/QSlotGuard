@@ -1,0 +1,131 @@
+const std = @import("std");
+const block = @import("block.zig");
+const gpt = @import("gpt.zig");
+const slot = @import("slot.zig");
+const ufs = @import("ufs.zig");
+const a = std.heap.c_allocator;
+
+const help =
+    \\qsg - Qualcomm slot metadata guard (read-only development build)
+    \\  qsg current
+    \\  qsg status [--sector-size 512|4096] DISK...
+    \\  qsg verify [--sector-size 512|4096] DISK...
+    \\  qsg ufs BSG_DEVICE
+    \\  qsg set-active a|b DISK...       (plan only)
+    \\  qsg mark-successful DISK...      (plan only; alias -m)
+    \\No device writes are implemented.
+    \\
+;
+
+pub export fn main(argc: c_int, argv: [*]const [*:0]const u8) c_int {
+    run(argv[1..@as(usize, @intCast(argc))]) catch |err| {
+        block.output(2, "qsg: ");
+        block.output(2, @errorName(err));
+        block.output(2, "\n");
+        return 1;
+    };
+    return 0;
+}
+
+fn run(args: []const [*:0]const u8) !void {
+    if (args.len == 0) { block.output(1, help); return; }
+    const cmd = std.mem.span(args[0]);
+    if (eq(cmd, "--help") or eq(cmd, "-h")) { block.output(1, help); return; }
+    if (eq(cmd, "current")) {
+        if (args.len != 1) return error.InvalidArguments;
+        block.print("{s}\n", .{@tagName(try slot.current())});
+        return;
+    }
+    if (eq(cmd, "ufs")) {
+        if (args.len != 2) return error.InvalidArguments;
+        block.print("bBootLunEn: {d}\n", .{try ufs.readBootLun(args[1])});
+        return;
+    }
+    const active = eq(cmd, "set-active");
+    const mark = eq(cmd, "mark-successful") or eq(cmd, "-m");
+    const status = eq(cmd, "status");
+    if (!active and !mark and !status and !eq(cmd, "verify")) return error.InvalidArguments;
+    var start: usize = 1;
+    var target: ?slot.Slot = null;
+    if (active) {
+        if (args.len < 3) return error.InvalidArguments;
+        const s = std.mem.span(args[1]);
+        target = if (eq(s, "a")) .a else if (eq(s, "b")) .b else return error.InvalidArguments;
+        start += 1;
+    } else if (mark) target = try slot.current();
+    var sector: u32 = 512;
+    if (start < args.len and eq(std.mem.span(args[start]), "--sector-size")) {
+        if (start + 1 >= args.len) return error.InvalidArguments;
+        sector = try std.fmt.parseInt(u32, std.mem.span(args[start+1]), 10);
+        start += 2;
+    }
+    if (start >= args.len) return error.NoDisks;
+    var all: std.ArrayList(gpt.Part) = .empty;
+    defer all.deinit(a);
+    for (args[start..]) |disk| {
+        const parts = gpt.load(a, disk, sector) catch |err| {
+            block.print("{s}: {s}\n", .{std.mem.span(disk), @errorName(err)});
+            return err;
+        };
+        defer a.free(parts);
+        for (parts) |p| {
+            for (all.items) |q| {
+                if (p.len != 0 and eq(p.label(), q.label())) return error.DuplicateLabel;
+                if (eq(&p.unique, &q.unique)) return error.DuplicateUniqueGuid;
+            }
+            try all.append(a, p);
+        }
+        block.print("{s}: GPT primary/backup CRC and entries OK ({d} partitions)\n", .{std.mem.span(disk), parts.len});
+    }
+    var warnings: usize = 0;
+    for (all.items) |p| {
+        const name = p.label();
+        if (status) {
+            block.print("{s: <24} ", .{name});
+            gpt.printGuid(p.guid);
+            block.print(" attr=0x{x:0>16}\n", .{p.attrs});
+        }
+        if (!std.mem.endsWith(u8, name, "_a") and !std.mem.endsWith(u8, name, "_b")) continue;
+        const is_a = name[name.len-1] == 'a';
+        var other: ?gpt.Part = null;
+        for (all.items) |q| {
+            const qname = q.label();
+            if (qname.len == name.len and eq(name[0..name.len-1], qname[0..qname.len-1]) and
+                qname[qname.len-1] == (if (is_a) @as(u8,'b') else @as(u8,'a'))) {
+                other = q;
+                break;
+            }
+        }
+        if (other == null) {
+            block.print("unpaired: {s}\n", .{name});
+            warnings += 1;
+            continue;
+        }
+        if (!is_a) continue;
+        const pair: slot.Pair = .{ .a = p, .b = other.? };
+        const m = slot.mode(pair);
+        block.print("pair {s}: {s}; active a={} b={}\n", .{name[0..name.len-2], @tagName(m), p.active(), pair.b.active()});
+        if (m == .invalid or m == .distinct) warnings += 1;
+        if (m == .placeholder and (p.active() == pair.b.active() or
+            p.active() == eq(&p.guid, &gpt.inactive_guid))) {
+            block.print("  WARNING: GUID/Active mismatch (OEM policy not assumed)\n", .{});
+            warnings += 1;
+        }
+        if (active) {
+            const guids = slot.planGuid(pair, target.?) catch continue;
+            if (!eq(&guids[0], &p.guid)) block.print("  candidate: move specialized GUID to {s}\n", .{@tagName(target.?)});
+        } else if (mark and m != .xbl) {
+            const selected = if (target.? == .a) p else pair.b;
+            const next = slot.markSuccessful(selected.attrs) catch {
+                block.print("  WARNING: unbootable {s}; refuse marking\n", .{selected.label()});
+                warnings += 1;
+                continue;
+            };
+            if (next != selected.attrs) block.print("  candidate: {s} attrs 0x{x} -> 0x{x} (policy unverified)\n", .{selected.label(), selected.attrs, next});
+        }
+    }
+    if (active or mark) block.output(1, "PLAN ONLY: no GPT or UFS writes performed. OEM attribute policy not yet verified.\n");
+    if (warnings != 0) return error.PolicyWarnings;
+}
+
+fn eq(x: []const u8, y: []const u8) bool { return std.mem.eql(u8, x, y); }
