@@ -81,7 +81,7 @@ fn run(args: []const [*:0]const u8) !void {
                 try block.checkMetadataRange(geo, c.header.first, c.header.last, c.header.current*geo.sector, geo.sector);
                 try block.checkMetadataRange(geo, c.header.first, c.header.last, c.header.table*geo.sector, c.entries.len);
             }
-            block.print("{s}: writable flag OK, sector={d}, bytes={d}, rdev={x}:{x}, GPT metadata aligned\n", .{d.path, geo.sector, geo.size, gpt.le(u32,&id,0), gpt.le(u32,&id,4)});
+            block.print("{s}: writable flag OK, sector={d}, bytes={d}, rdev={d}:{d}, GPT metadata aligned\n", .{d.path, geo.sector, geo.size, gpt.le(u32,&id,0), gpt.le(u32,&id,4)});
         }
         block.print("Boot LU={d}; read-only preflight complete.\n", .{lun});
         return;

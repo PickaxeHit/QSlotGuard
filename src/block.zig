@@ -176,7 +176,7 @@ pub fn lockBlockDevice(fd: c_int) !Geometry {
 
 pub fn checkMetadataRange(g: Geometry, first: u64, last: u64, off: u64, len: usize) !void {
     const sec: u64 = g.sector;
-    if ((sec != 512 and sec != 4096) or g.size % sec != 0 or
+    if ((sec != 512 and sec != 4096) or g.size % sec != 0 or g.size / sec < 6 or
         first < 2 or first > last or last >= g.size / sec - 1)
         return error.InvalidGeometry;
     if (len == 0 or off % sec != 0 or len % sec != 0 or off < sec or

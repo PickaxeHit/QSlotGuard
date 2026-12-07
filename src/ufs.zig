@@ -75,8 +75,15 @@ pub fn writeBootLun(path: [*:0]const u8, expected: u32, target: u32) !void {
     const fd = block.open(path, 2 | block.o_nofollow);
     if (fd < 0) return error.OpenFailed;
     defer _ = block.close(fd);
-    if (try query(fd, null) != expected) return error.BootLunChanged;
+    return transition(fd, expected, target, query);
+}
+
+// Shared transition logic is injectable for transport-independent tests.
+pub fn transition(context: anytype, expected: u32, target: u32, query_fn: anytype) !void {
+    if ((expected != 1 and expected != 2) or (target != 1 and target != 2))
+        return error.InvalidBootLun;
+    if (try query_fn(context, null) != expected) return error.BootLunChanged;
     if (expected == target) return;
-    _ = try query(fd, target);
-    if (try query(fd, null) != target) return error.BootLunReadbackMismatch;
+    _ = try query_fn(context, target);
+    if (try query_fn(context, null) != target) return error.BootLunReadbackMismatch;
 }
