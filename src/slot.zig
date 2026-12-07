@@ -20,15 +20,54 @@ pub fn mode(p: Pair) Mode {
     return .distinct;
 }
 
-pub fn planGuid(p: Pair, target: Slot) ![2]gpt.Guid {
-    switch (mode(p)) {
-        .same, .boot_lu => return .{ p.a.guid, p.b.guid },
-        .invalid, .distinct => return error.UnknownGuidPolicy,
-        .placeholder => {
-            const real = if (std.mem.eql(u8, &p.a.guid, &gpt.inactive_guid)) p.b.guid else p.a.guid;
-            return if (target == .a) .{ real, gpt.inactive_guid } else .{ gpt.inactive_guid, real };
-        },
+// Read-only candidate policy based on SM8750 stock ABL differential observations.
+// The placeholder GUID is descriptive, not authoritative for active identity.
+pub const active_mask: u64 = @as(u64, 1) << 50;
+pub const boot_byte_mask: u64 = @as(u64, 0xff) << 48;
+pub const priority_mask: u64 = @as(u64, 3) << 48;
+
+pub const Plan = struct {
+    guids: [2]gpt.Guid,
+    attrs: [2]u64,
+    skipped: bool = false,
+};
+
+pub fn planActive(p: Pair, target: Slot, is_boot: bool) !Plan {
+    const m = mode(p);
+    if (m == .invalid) return error.InvalidPair;
+    const aa = p.a.active();
+    const ba = p.b.active();
+    var out: Plan = .{ .guids = .{ p.a.guid, p.b.guid }, .attrs = .{ p.a.attrs, p.b.attrs } };
+    if (aa and ba) return error.AmbiguousActiveSlot;
+    if (!aa and !ba) {
+        if (is_boot) return error.UnknownActiveSlot;
+        out.skipped = true;
+        return out;
     }
+    const current_active: Slot = if (aa) .a else .b;
+    if (current_active == target) return out;
+    if (m == .boot_lu) {
+        // Both physical boot LUs must retain their own usable firmware GUID.
+        // Reject differing GUIDs until that platform's policy is established.
+        if (!std.mem.eql(u8, &p.a.guid, &p.b.guid)) return error.UnknownBootLuGuidPolicy;
+        if (is_boot) return error.InvalidPair;
+    } else {
+        out.guids = .{ p.b.guid, p.a.guid };
+    }
+    const new: usize = if (target == .a) 0 else 1;
+    const old: usize = 1 - new;
+    if (is_boot) {
+        out.attrs[new] = (out.attrs[new] & ~boot_byte_mask) | (@as(u64, 0x3f) << 48);
+        out.attrs[old] = (out.attrs[old] & ~(active_mask | priority_mask)) | (@as(u64, 2) << 48);
+    } else {
+        out.attrs[new] |= active_mask;
+        out.attrs[old] &= ~active_mask;
+    }
+    return out;
+}
+
+pub fn planGuid(p: Pair, target: Slot) ![2]gpt.Guid {
+    return (try planActive(p, target, false)).guids;
 }
 
 pub fn markSuccessful(attrs: u64) !u64 {

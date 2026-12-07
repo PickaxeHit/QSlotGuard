@@ -98,6 +98,23 @@ fn run(args: []const [*:0]const u8) !void {
         block.print("{s}: GPT primary/backup CRC and entries OK ({d} partitions)\n", .{std.mem.span(disk), parts.len});
     }
     var warnings: usize = 0;
+    var boot_pair: ?slot.Pair = null;
+    for (all.items) |p| {
+        if (!eq(p.label(), "boot_a")) continue;
+        for (all.items) |q| {
+            if (eq(q.label(), "boot_b")) boot_pair = .{ .a = p, .b = q };
+        }
+    }
+    if (active or mark) {
+        const bp = boot_pair orelse return error.MissingBootPair;
+        if (bp.a.active() == bp.b.active()) return error.AmbiguousBootActive;
+        if (auto_dev) |dev| {
+            const lun = try ufs.readBootLun(dev.bsg.ptr);
+            const expected: u32 = if (bp.a.active()) 1 else 2;
+            if (lun != expected) return error.BootLunActiveMismatch;
+            block.print("Boot LU: {d}; GPT active: {s}\\n", .{lun, if (bp.a.active()) "a" else "b"});
+        }
+    }
     for (all.items) |p| {
         const name = p.label();
         if (status) {
@@ -125,26 +142,32 @@ fn run(args: []const [*:0]const u8) !void {
         const pair: slot.Pair = .{ .a = p, .b = other.? };
         const m = slot.mode(pair);
         const base = name[0..name.len-2];
-        if (m == .boot_lu) {
-            block.print("pair {s}: boot_lu; attrs a=0x{x:0>16} b=0x{x:0>16} (not ordinary slot flags)\n", .{base, p.attrs, pair.b.attrs});
-            continue;
-        }
-        block.print("pair {s}: {s}; active a={} b={}\n", .{base, @tagName(m), p.active(), pair.b.active()});
+        block.print("pair {s}: {s}; active a={} b={}\\n", .{base, @tagName(m), p.active(), pair.b.active()});
         if (m == .invalid) { warnings += 1; continue; }
-        if (m == .distinct) {
-            block.output(1, "  distinct GUIDs: preserve; OEM policy not verified\n");
-            if (active or mark) warnings += 1;
-            continue;
-        }
-        if (m == .placeholder and (p.active() == pair.b.active() or
-            p.active() == eq(&p.guid, &gpt.inactive_guid))) {
-            block.print("  WARNING: GUID/Active mismatch (OEM policy not assumed)\n", .{});
+        if (p.active() and pair.b.active()) {
+            block.output(1, "  WARNING: both active\\n");
             warnings += 1;
             continue;
         }
         if (active) {
-            const guids = slot.planGuid(pair, target.?) catch continue;
-            if (!eq(&guids[0], &p.guid)) block.print("  candidate: move specialized GUID to {s}\n", .{@tagName(target.?)});
+            const bp = boot_pair.?;
+            if (p.active() != pair.b.active() and p.active() != bp.a.active()) {
+                block.output(1, "  WARNING: active direction differs from boot; skipped\\n");
+                warnings += 1;
+                continue;
+            }
+            const plan = slot.planActive(pair, target.?, eq(base, "boot")) catch |err| {
+                block.print("  WARNING: {s}\\n", .{@errorName(err)});
+                warnings += 1;
+                continue;
+            };
+            if (plan.skipped) {
+                block.output(1, "  skipped: no active bit on either slot\\n");
+                continue;
+            }
+            if (!eq(&plan.guids[0], &p.guid)) block.output(1, "  candidate: exchange type GUIDs\\n");
+            if (plan.attrs[0] != p.attrs or plan.attrs[1] != pair.b.attrs)
+                block.print("  candidate: attrs A 0x{x:0>16} -> 0x{x:0>16}; B 0x{x:0>16} -> 0x{x:0>16}\\n", .{p.attrs, plan.attrs[0], pair.b.attrs, plan.attrs[1]});
         } else if (mark) {
             // Only the boot pair is a candidate here; other per-partition flags
             // need OEM differential evidence. Never infer flags from a name alone.
@@ -159,7 +182,8 @@ fn run(args: []const [*:0]const u8) !void {
             if (next != selected.attrs) block.print("  candidate: {s} attrs 0x{x} -> 0x{x} (policy unverified)\n", .{selected.label(), selected.attrs, next});
         }
     }
-    if (active or mark) block.output(1, "PLAN ONLY: no GPT or UFS writes performed. OEM attribute policy not yet verified.\n");
+    if (active) block.print("Candidate Boot LU: {d}\\n", .{@as(u32, if (target.? == .a) 1 else 2)});
+    if (active or mark) block.output(1, "PLAN ONLY: SM8750 candidate policy, not Lenovo-verified; no GPT or UFS writes performed.\\n");
     if (warnings != 0) return error.PolicyWarnings;
 }
 

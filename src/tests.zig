@@ -22,18 +22,47 @@ test "GPT header CRC and geometry" {
     buf[56] ^= 1;
     try std.testing.expectError(error.BadHeaderCrc, gpt.parseHeader(&buf, 1, 1000));
 }
-test "GUID assignment ignores active bit and is idempotent" {
+test "active flags determine GUID direction, including active placeholder" {
     const real: gpt.Guid = @splat(1);
-    const p: gpt.Part = .{ .guid = real, .unique = @splat(2), .first = 1, .last = 2, .attrs = 0 };
+    var p: gpt.Part = .{ .guid = gpt.inactive_guid, .unique = @splat(2), .first = 1, .last = 2, .attrs = 0x1004000000000000 };
     var q = p;
-    q.guid = gpt.inactive_guid;
-    const first = try slot.planGuid(.{ .a = p, .b = q }, .b);
-    try std.testing.expectEqual(gpt.inactive_guid, first[0]);
-    try std.testing.expectEqual(real, first[1]);
-    var pa = p;
-    pa.guid = first[0];
-    q.guid = first[1];
-    try std.testing.expectEqual(first, try slot.planGuid(.{ .a = pa, .b = q }, .b));
+    q.guid = real;
+    q.attrs = 0x1000000000000000;
+    const first = try slot.planActive(.{ .a = p, .b = q }, .b, false);
+    try std.testing.expectEqual(real, first.guids[0]);
+    try std.testing.expectEqual(gpt.inactive_guid, first.guids[1]);
+    try std.testing.expectEqual(q.attrs, first.attrs[0]);
+    try std.testing.expectEqual(p.attrs, first.attrs[1]);
+    p.guid = first.guids[0]; p.attrs = first.attrs[0];
+    q.guid = first.guids[1]; q.attrs = first.attrs[1];
+    try std.testing.expectEqual(first, try slot.planActive(.{ .a = p, .b = q }, .b, false));
+}
+test "distinct GUID and boot retry transition preserve unrelated bits" {
+    const p: gpt.Part = .{ .guid = @splat(1), .unique = @splat(2), .first = 1, .last = 2, .attrs = 0x1077000000000001 };
+    var q = p;
+    q.guid = @splat(3);
+    q.attrs = 0x1072000000000002;
+    const plan = try slot.planActive(.{ .a = p, .b = q }, .b, true);
+    try std.testing.expectEqual(q.guid, plan.guids[0]);
+    try std.testing.expectEqual(p.guid, plan.guids[1]);
+    try std.testing.expectEqual(@as(u64, 0x1072000000000001), plan.attrs[0]);
+    try std.testing.expectEqual(@as(u64, 0x103f000000000002), plan.attrs[1]);
+}
+test "boot LU flags retain bit 55, ambiguous and unused pairs" {
+    var p: gpt.Part = .{ .guid = @splat(1), .unique = @splat(2), .first = 1, .last = 2, .attrs = 0x10c4000000000000, .boot_lun = 1 };
+    var q = p;
+    q.boot_lun = 2;
+    q.attrs = 0x10c0000000000000;
+    const plan = try slot.planActive(.{ .a = p, .b = q }, .b, false);
+    try std.testing.expectEqual(p.guid, plan.guids[0]);
+    try std.testing.expectEqual(q.attrs, plan.attrs[0]);
+    try std.testing.expectEqual(p.attrs, plan.attrs[1]);
+    p.attrs &= ~slot.active_mask;
+    try std.testing.expect((try slot.planActive(.{ .a = p, .b = q }, .b, false)).skipped);
+    try std.testing.expectError(error.UnknownActiveSlot, slot.planActive(.{ .a = p, .b = q }, .b, true));
+    p.attrs |= slot.active_mask;
+    q.attrs |= slot.active_mask;
+    try std.testing.expectError(error.AmbiguousActiveSlot, slot.planActive(.{ .a = p, .b = q }, .b, false));
 }
 test "mark is idempotent and refuses unbootable" {
     const attrs = @as(u64, 0x3f) << 48;
