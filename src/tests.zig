@@ -108,3 +108,78 @@ test "Linux ABL systemd slot suffix and conflicts" {
     try std.testing.expectEqual(@as(?slot.Slot, null), try slot.parseSlot("systemd.setenv=OTHER=value"));
     try std.testing.expectError(error.ConflictingSlotSuffix, slot.parseSlot("androidboot.slot_suffix=_a systemd.setenv=\"SLOT_SUFFIX=_b\""));
 }
+
+const ufs = @import("ufs.zig");
+const block = @import("block.zig");
+
+test "UFS query wire encoding and response validation" {
+    const read = try ufs.queryBytes(null);
+    const write = try ufs.queryBytes(2);
+    try std.testing.expectEqual(@as(u8, 0x01), read[5]);
+    try std.testing.expectEqual(@as(u8, 0x03), read[12]);
+    try std.testing.expectEqual(@as(u8, 0x81), write[5]);
+    try std.testing.expectEqual(@as(u8, 0x04), write[12]);
+    try std.testing.expectEqualSlices(u8, &.{0,0,0,2}, write[20..24]);
+    try std.testing.expectError(error.InvalidBootLun, ufs.queryBytes(0));
+    try std.testing.expectError(error.InvalidBootLun, ufs.queryBytes(3));
+    var reply = write;
+    reply[0] = 0x36;
+    _ = try ufs.decodeReply(reply, 4);
+    try std.testing.expectError(error.InvalidQueryReply, ufs.decodeReply(reply, 3));
+    reply[6] = 1;
+    try std.testing.expectError(error.InvalidQueryReply, ufs.decodeReply(reply, 4));
+}
+test "block GPT write range cannot touch usable data or protective MBR" {
+    const geom: block.Geometry = .{ .sector = 4096, .size = 4096*128 };
+    try block.checkMetadataRange(geom, 6, 122, 4096, 4096);
+    try block.checkMetadataRange(geom, 6, 122, 123*4096, 5*4096);
+    try std.testing.expectError(error.UnalignedMetadataRange, block.checkMetadataRange(geom, 6, 122, 0, 4096));
+    try std.testing.expectError(error.UnalignedMetadataRange, block.checkMetadataRange(geom, 6, 122, 4096, 128));
+    try std.testing.expectError(error.OverlapsUsableArea, block.checkMetadataRange(geom, 6, 122, 5*4096, 2*4096));
+    try std.testing.expectError(error.OverlapsUsableArea, block.checkMetadataRange(geom, 6, 122, 122*4096, 4096));
+    try std.testing.expectError(error.UnalignedMetadataRange, block.checkMetadataRange(geom, 6, 122, 128*4096, 4096));
+}
+
+test "UFS write transition sequence and refusal paths" {
+    const Mock = struct {
+        value: u32 = 1,
+        reads: usize = 0,
+        writes: usize = 0,
+        ignore_write: bool = false,
+        fail_write: bool = false,
+        fn query(self: *@This(), target: ?u32) !u32 {
+            if (target) |v| {
+                self.writes += 1;
+                if (self.fail_write) return error.MockTransportFailure;
+                if (!self.ignore_write) self.value = v;
+                return 0;
+            }
+            self.reads += 1;
+            return self.value;
+        }
+    };
+    var m: Mock = .{};
+    try ufs.transition(&m, 1, 2, Mock.query);
+    try std.testing.expectEqual(@as(u32, 2), m.value);
+    try std.testing.expectEqual(@as(usize, 2), m.reads);
+    try std.testing.expectEqual(@as(usize, 1), m.writes);
+    try ufs.transition(&m, 2, 2, Mock.query);
+    try std.testing.expectEqual(@as(usize, 1), m.writes);
+    try std.testing.expectError(error.BootLunChanged, ufs.transition(&m, 1, 2, Mock.query));
+    try std.testing.expectEqual(@as(usize, 1), m.writes);
+    m.ignore_write = true;
+    try std.testing.expectError(error.BootLunReadbackMismatch, ufs.transition(&m, 2, 1, Mock.query));
+    m.fail_write = true;
+    try std.testing.expectError(error.MockTransportFailure, ufs.transition(&m, 2, 1, Mock.query));
+    try std.testing.expectError(error.InvalidBootLun, ufs.writeBootLun("/dev/null", 0, 2));
+}
+test "block write primitive rejects non-block targets before pwrite" {
+    const fd = block.open("/dev/null", 0);
+    if (fd < 0) return error.OpenFailed;
+    defer _ = block.close(fd);
+    const geo: block.Geometry = .{ .sector = 4096, .size = 4096*128 };
+    const bytes: [4096]u8 = @splat(0);
+    try std.testing.expectError(error.NotBlockDevice, block.writeBlockMetadata(fd, geo, 6, 122, 4096, &bytes));
+    try std.testing.expectError(error.NotBlockDevice, block.lockBlockDevice(fd));
+    try std.testing.expectError(error.InvalidGeometry, block.checkMetadataRange(.{.sector=4096,.size=0}, 6, 122, 4096, 4096));
+}

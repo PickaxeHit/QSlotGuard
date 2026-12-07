@@ -23,15 +23,21 @@ comptime {
         @compileError("Unsupported Linux BSG ABI");
 }
 
-pub fn readBootLun(path: [*:0]const u8) !u32 {
-    const fd = block.open(path, 0); // read-only; some kernels may require O_RDWR for SG_IO
-    if (fd < 0) return error.OpenFailed;
-    defer _ = block.close(fd);
-    var req: Request = .{};
-    req.upiu[0] = 0x16; // QUERY_REQ
-    req.upiu[5] = 0x01; // standard read
-    req.upiu[12] = 0x03; // READ_ATTR
-    req.upiu[13] = 0x00; // BOOT_LU_EN
+pub fn queryBytes(write_value: ?u32) ![32]u8 {
+    var upiu: [32]u8 = @splat(0);
+    upiu[0] = 0x16;
+    upiu[5] = if (write_value != null) 0x81 else 0x01;
+    upiu[12] = if (write_value != null) 0x04 else 0x03;
+    upiu[13] = 0; // BOOT_LU_EN
+    if (write_value) |value| {
+        if (value != 1 and value != 2) return error.InvalidBootLun;
+        std.mem.writeInt(u32, upiu[20..24], value, .big);
+    }
+    return upiu;
+}
+
+fn query(fd: c_int, write_value: ?u32) !u32 {
+    var req: Request = .{ .upiu = try queryBytes(write_value) };
     var reply: Reply = .{};
     var io: SgIoV4 = .{
         .request_len = @sizeOf(Request), .request = @intFromPtr(&req),
@@ -41,9 +47,43 @@ pub fn readBootLun(path: [*:0]const u8) !u32 {
     if (io.driver_status != 0 or io.transport_status != 0 or io.device_status != 0 or
         io.info & 1 != 0 or reply.result != 0 or io.response_len < @sizeOf(Reply))
         return error.QueryFailed;
-    if (reply.upiu[0] != 0x36 or reply.upiu[6] != 0 or reply.upiu[7] != 0 or
-        reply.upiu[12] != 0x03 or reply.upiu[13] != 0x00) return error.InvalidQueryReply;
-    const value = std.mem.readInt(u32, reply.upiu[20..24], .big);
-    if (value > 2) return error.UnknownBootLun;
+    return decodeReply(reply.upiu, req.upiu[12]);
+}
+
+pub fn decodeReply(upiu: [32]u8, opcode: u8) !u32 {
+    if (upiu[0] != 0x36 or upiu[6] != 0 or upiu[7] != 0 or
+        upiu[12] != opcode or upiu[13] != 0 or upiu[14] != 0 or upiu[15] != 0)
+        return error.InvalidQueryReply;
+    const value = std.mem.readInt(u32, upiu[20..24], .big);
+    // Write replies need not be used as proof of persistence; issue a new read.
+    if (opcode == 0x03 and value > 2) return error.UnknownBootLun;
     return value;
+}
+
+pub fn readBootLun(path: [*:0]const u8) !u32 {
+    const fd = block.open(path, 0 | block.o_nofollow);
+    if (fd < 0) return error.OpenFailed;
+    defer _ = block.close(fd);
+    return query(fd, null);
+}
+
+// Only called by an explicitly authorized transaction after GPT readback.
+// Compare-and-set is a userspace guard, not an atomic device operation.
+pub fn writeBootLun(path: [*:0]const u8, expected: u32, target: u32) !void {
+    if ((expected != 1 and expected != 2) or (target != 1 and target != 2))
+        return error.InvalidBootLun;
+    const fd = block.open(path, 2 | block.o_nofollow);
+    if (fd < 0) return error.OpenFailed;
+    defer _ = block.close(fd);
+    return transition(fd, expected, target, query);
+}
+
+// Shared transition logic is injectable for transport-independent tests.
+pub fn transition(context: anytype, expected: u32, target: u32, query_fn: anytype) !void {
+    if ((expected != 1 and expected != 2) or (target != 1 and target != 2))
+        return error.InvalidBootLun;
+    if (try query_fn(context, null) != expected) return error.BootLunChanged;
+    if (expected == target) return;
+    _ = try query_fn(context, target);
+    if (try query_fn(context, null) != target) return error.BootLunReadbackMismatch;
 }
