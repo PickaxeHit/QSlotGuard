@@ -9,7 +9,7 @@ jobs:
         with:
           version: 0.17.1
       - run: zig version
-      - run: zig build test -Doptimize=ReleaseSafe
-      - run: zig build -Doptimize=ReleaseSafe
+      - run: zig build test -Doptimize=safe
+      - run: zig build -Doptimize=safe
       - run: ./zig-out/bin/qsg --help
-      - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSafe
+      - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=safe

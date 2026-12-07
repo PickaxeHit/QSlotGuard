@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Optimization mode") orelse .ReleaseSafe;
+    const optimize = b.option(std.builtin.Optimize, "optimize", "Optimization mode") orelse .safe;
     const exe = b.addExecutable(.{
         .name = "qsg",
         .root_module = b.createModule(.{

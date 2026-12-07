@@ -7,7 +7,7 @@ CLI: `qsg`. Initial target: Qualcomm UFS devices on Linux.
 
 Requires Zig 0.17.1. No Meson/CMake.
 
-    zig build -Doptimize=ReleaseSafe
+    zig build -Doptimize=safe
     zig build test
     zig-out/bin/qsg --help
 
