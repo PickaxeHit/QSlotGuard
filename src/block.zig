@@ -73,7 +73,7 @@ extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 extern "c" fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: i64) isize;
 extern "c" fn fsync(fd: c_int) c_int;
 
-fn statImage(fd: c_int) ![256]u8 {
+fn statFd(fd: c_int) ![256]u8 {
     // statx: stx_mask at 0, stx_mode at 28; AT_EMPTY_PATH, STATX_TYPE.
     var st: [256]u8 align(8) = @splat(0);
     // Use the Linux statx syscall directly; musl need not expose a statx wrapper.
@@ -85,9 +85,13 @@ fn statImage(fd: c_int) ![256]u8 {
     const empty: [*:0]const u8 = "";
     if (syscall(nr, @as(c_long, fd), empty, @as(c_long, 0x1000), @as(c_long, 0x101), &st) != 0)
         return error.StatFailed;
-    if (std.mem.readInt(u32, st[0..4], .little) & 1 == 0 or
-        std.mem.readInt(u16, st[28..30], .little) & 0xf000 != 0x8000)
-        return error.NotRegularImage;
+    if (std.mem.readInt(u32, st[0..4], .little) & 1 == 0) return error.StatFailed;
+    return st;
+}
+
+fn statImage(fd: c_int) ![256]u8 {
+    const st = try statFd(fd);
+    if (std.mem.readInt(u16, st[28..30], .little) & 0xf000 != 0x8000) return error.NotRegularImage;
     return st;
 }
 
@@ -131,4 +135,61 @@ pub fn writeImageAt(fd: c_int, bytes: []const u8, offset: u64) !void {
 
 pub fn syncImage(fd: c_int) !void {
     if (fsync(fd) != 0) return error.SyncFailed;
+}
+
+// Strict block geometry: never fall back to regular-file lseek.
+pub fn blockGeometry(fd: c_int) !Geometry {
+    const st = try statFd(fd);
+    if (std.mem.readInt(u16, st[28..30], .little) & 0xf000 != 0x6000) return error.NotBlockDevice;
+    var sector: c_int = 0;
+    var size: u64 = 0;
+    if (ioctl(fd, 0x1268, &sector) != 0 or ioctl(fd, 0x80081272, &size) != 0)
+        return error.GeometryFailed;
+    if (sector != 512 and sector != 4096) return error.UnsupportedSectorSize;
+    const sec: u32 = @intCast(sector);
+    if (size % sec != 0 or size / sec < 6) return error.InvalidGeometry;
+    return .{ .sector = sec, .size = size };
+}
+
+pub fn blockIdentity(fd: c_int) ![16]u8 {
+    const st = try statFd(fd);
+    if (std.mem.readInt(u16, st[28..30], .little) & 0xf000 != 0x6000) return error.NotBlockDevice;
+    var id: [16]u8 = @splat(0);
+    @memcpy(id[0..8], st[128..136]); // stx_rdev_major/minor
+    return id;
+}
+
+pub fn checkBlockWritable(fd: c_int) !Geometry {
+    const g = try blockGeometry(fd);
+    var ro: c_int = 1;
+    if (ioctl(fd, 0x125e, &ro) != 0) return error.ReadOnlyCheckFailed; // BLKROGET
+    if (ro != 0) return error.ReadOnlyBlockDevice;
+    return g;
+}
+
+pub fn lockBlockDevice(fd: c_int) !Geometry {
+    const g = try checkBlockWritable(fd);
+    // Advisory coordination among qsg instances; not a kernel-wide exclusive claim.
+    if (flock(fd, 2 | 4) != 0) return error.BlockDeviceLocked;
+    return g;
+}
+
+pub fn checkMetadataRange(g: Geometry, first: u64, last: u64, off: u64, len: usize) !void {
+    const sec: u64 = g.sector;
+    if ((sec != 512 and sec != 4096) or g.size % sec != 0 or
+        first < 2 or first > last or last >= g.size / sec - 1)
+        return error.InvalidGeometry;
+    if (len == 0 or off % sec != 0 or len % sec != 0 or off < sec or
+        off > g.size or len > g.size-off) return error.UnalignedMetadataRange;
+    if (off < (last+1)*sec and off+len > first*sec) return error.OverlapsUsableArea;
+}
+
+// Writes a full-sector GPT metadata region, only on a validated block device.
+// The caller supplies the usable bounds from a validated original GPT.
+pub fn writeBlockMetadata(fd: c_int, g: Geometry, first: u64, last: u64, off: u64, bytes: []const u8) !void {
+    const now = try checkBlockWritable(fd);
+    if (now.sector != g.sector or now.size != g.size) return error.GeometryChanged;
+    try checkMetadataRange(g, first, last, off, bytes.len);
+    try writeImageAt(fd, bytes, off);
+    try syncImage(fd);
 }

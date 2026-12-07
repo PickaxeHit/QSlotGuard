@@ -20,7 +20,8 @@ const help =
     \\  qsg mark-successful [DISK...]      (plan only; alias -m)
     \\  qsg switch-images a|b --sector-size N --journal FILE [--stop-after N] IMAGE...
     \\  qsg rollback-images JOURNAL IMAGE...
-    \\No block-device or UFS writes are implemented.
+    \\  qsg preflight                    (read-only live backend checks)
+    \\Live write primitives exist; live apply is not yet enabled.
     \\
 ;
 
@@ -57,6 +58,32 @@ fn run(args: []const [*:0]const u8) !void {
             block.print("UFS host: {s}\nBSG: {s}\n", .{dev.host, dev.bsg});
             for (dev.disks.items) |d| block.print("{s}: boot_lun_id={d}\n", .{d.path, d.boot_lun});
         }
+        return;
+    }
+    if (eq(cmd, "preflight")) {
+        if (args.len != 1) return error.InvalidArguments;
+        var dev = try discovery.discover(a);
+        defer dev.deinit(a);
+        const lun = try ufs.readBootLun(dev.bsg.ptr);
+        if (lun != 1 and lun != 2) return error.InvalidBootLun;
+        for (dev.disks.items) |d| {
+            const fd = block.open(d.path.ptr, 0 | block.o_nofollow);
+            if (fd < 0) return error.OpenFailed;
+            defer _ = block.close(fd);
+            const geo = try block.checkBlockWritable(fd);
+            const id = try block.blockIdentity(fd);
+            const info = try gpt.inspectFd(a, fd, geo);
+            defer info.deinit(a);
+            if (info.health() != .healthy) return error.GptNeedsAttention;
+            const p = info.primary.copy.?;
+            const bk = info.backup.copy.?;
+            for ([_]gpt.Copy{p,bk}) |c| {
+                try block.checkMetadataRange(geo, c.header.first, c.header.last, c.header.current*geo.sector, geo.sector);
+                try block.checkMetadataRange(geo, c.header.first, c.header.last, c.header.table*geo.sector, c.entries.len);
+            }
+            block.print("{s}: writable flag OK, sector={d}, bytes={d}, rdev={x}:{x}, GPT metadata aligned\n", .{d.path, geo.sector, geo.size, gpt.le(u32,&id,0), gpt.le(u32,&id,4)});
+        }
+        block.print("Boot LU={d}; read-only preflight complete.\n", .{lun});
         return;
     }
     if (eq(cmd, "rollback-images")) {

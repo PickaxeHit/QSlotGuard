@@ -108,3 +108,34 @@ test "Linux ABL systemd slot suffix and conflicts" {
     try std.testing.expectEqual(@as(?slot.Slot, null), try slot.parseSlot("systemd.setenv=OTHER=value"));
     try std.testing.expectError(error.ConflictingSlotSuffix, slot.parseSlot("androidboot.slot_suffix=_a systemd.setenv=\"SLOT_SUFFIX=_b\""));
 }
+
+const ufs = @import("ufs.zig");
+const block = @import("block.zig");
+
+test "UFS query wire encoding and response validation" {
+    const read = try ufs.queryBytes(null);
+    const write = try ufs.queryBytes(2);
+    try std.testing.expectEqual(@as(u8, 0x01), read[5]);
+    try std.testing.expectEqual(@as(u8, 0x03), read[12]);
+    try std.testing.expectEqual(@as(u8, 0x81), write[5]);
+    try std.testing.expectEqual(@as(u8, 0x04), write[12]);
+    try std.testing.expectEqualSlices(u8, &.{0,0,0,2}, write[20..24]);
+    try std.testing.expectError(error.InvalidBootLun, ufs.queryBytes(0));
+    try std.testing.expectError(error.InvalidBootLun, ufs.queryBytes(3));
+    var reply = write;
+    reply[0] = 0x36;
+    _ = try ufs.decodeReply(reply, 4);
+    try std.testing.expectError(error.InvalidQueryReply, ufs.decodeReply(reply, 3));
+    reply[6] = 1;
+    try std.testing.expectError(error.InvalidQueryReply, ufs.decodeReply(reply, 4));
+}
+test "block GPT write range cannot touch usable data or protective MBR" {
+    const geom: block.Geometry = .{ .sector = 4096, .size = 4096*128 };
+    try block.checkMetadataRange(geom, 6, 122, 4096, 4096);
+    try block.checkMetadataRange(geom, 6, 122, 123*4096, 5*4096);
+    try std.testing.expectError(error.UnalignedMetadataRange, block.checkMetadataRange(geom, 6, 122, 0, 4096));
+    try std.testing.expectError(error.UnalignedMetadataRange, block.checkMetadataRange(geom, 6, 122, 4096, 128));
+    try std.testing.expectError(error.OverlapsUsableArea, block.checkMetadataRange(geom, 6, 122, 5*4096, 2*4096));
+    try std.testing.expectError(error.OverlapsUsableArea, block.checkMetadataRange(geom, 6, 122, 122*4096, 4096));
+    try std.testing.expectError(error.UnalignedMetadataRange, block.checkMetadataRange(geom, 6, 122, 128*4096, 4096));
+}
