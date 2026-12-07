@@ -44,8 +44,15 @@ pub fn parseSlot(text: []const u8) !?Slot {
         var words = std.mem.tokenizeAny(u8, line, " \t");
         while (words.next()) |word| {
             const key = "androidboot.slot_suffix";
-            if (!std.mem.startsWith(u8, word, key)) continue;
-            var value = word[key.len..];
+            const le_key = "systemd.setenv=";
+            var value: []const u8 = undefined;
+            if (std.mem.startsWith(u8, word, le_key)) {
+                const env = std.mem.trim(u8, word[le_key.len..], "\"");
+                if (!std.mem.startsWith(u8, env, "SLOT_SUFFIX=")) continue;
+                value = env["SLOT_SUFFIX".len..];
+            } else if (std.mem.startsWith(u8, word, key)) {
+                value = word[key.len..];
+            } else continue;
             if (value.len == 0) {
                 const eq = words.next() orelse return error.BadSlotSuffix;
                 if (!std.mem.eql(u8, eq, "=")) return error.BadSlotSuffix;
