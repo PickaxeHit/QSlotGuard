@@ -71,6 +71,10 @@ pub const o_nofollow: c_int = switch (@import("builtin").target.cpu.arch) { .aar
 extern "c" fn syscall(number: c_long, ...) c_long;
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 extern "c" fn __errno_location() *c_int;
+extern "c" fn mkdir(path: [*:0]const u8, mode: c_uint) c_int;
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+extern "c" fn geteuid() c_uint;
+
 const Timespec = extern struct { sec: i64, nsec: i64 };
 extern "c" fn clock_gettime(clock: c_int, ts: *Timespec) c_int;
 extern "c" fn clock_nanosleep(clock: c_int, flags: c_int, request: *const Timespec, remain: ?*Timespec) c_int;
@@ -140,7 +144,7 @@ fn statFd(fd: c_int) ![256]u8 {
         else => @compileError("unsupported statx ABI"),
     };
     const empty: [*:0]const u8 = "";
-    if (syscall(nr, @as(c_long, fd), empty, @as(c_long, 0x1000), @as(c_long, 0x101), &st) != 0)
+    if (syscall(nr, @as(c_long, fd), empty, @as(c_long, 0x1000), @as(c_long, 0x10b), &st) != 0)
         return error.StatFailed;
     if (std.mem.readInt(u32, st[0..4], .little) & 1 == 0) return error.StatFailed;
     return st;
@@ -267,4 +271,26 @@ pub fn charIdentity(fd: c_int) ![16]u8 {
     var id: [16]u8 = @splat(0);
     @memcpy(id[0..8], st[128..136]);
     return id;
+}
+
+pub fn defaultJournal() ![:0]u8 {
+    const allocator = std.heap.c_allocator;
+    const base: [*:0]const u8 = "/var/lib/qsg";
+    if (geteuid() != 0) return error.RootRequiredForDefaultJournal;
+    if (mkdir(base, 0o700) != 0 and __errno_location().* != 17) return error.CreateJournalDirectoryFailed;
+    const fd = open(base, o_directory | o_nofollow);
+    if (fd < 0) return error.OpenJournalDirectoryFailed;
+    defer _ = close(fd);
+    const st = try statFd(fd);
+    const mask = std.mem.readInt(u32, st[0..4], .little);
+    const mode = std.mem.readInt(u16, st[28..30], .little);
+    const uid = std.mem.readInt(u32, st[20..24], .little);
+    if (mask & 0x0a != 0x0a or uid != 0 or mode & 0xf1ff != 0x41c0) return error.UnsafeJournalDirectory;
+    try syncParent(base);
+    var template = "/var/lib/qsg/txn-XXXXXX".*;
+    const dir = mkdtemp(&template) orelse return error.CreateJournalDirectoryFailed;
+    try syncParent(dir);
+    const path = try std.fmt.allocPrint(allocator, "{s}/transaction.qsg", .{std.mem.span(dir)});
+    defer allocator.free(path);
+    return allocator.dupeSentinel(u8, path, 0);
 }

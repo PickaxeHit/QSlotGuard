@@ -21,11 +21,11 @@ pub const Boot = struct {
     initial: u32 = 0,
     target: u32 = 0,
 
-    pub fn openSimulated(path: [*:0]const u8) !Boot {
-        const fd = block.open(path, 2 | block.o_nofollow);
+    pub fn openSimulated(path: [*:0]const u8, writable: bool) !Boot {
+        const fd = block.open(path, (if (writable) @as(c_int, 2) else 0) | block.o_nofollow);
         if (fd < 0) return error.OpenFailed;
         errdefer _ = block.close(fd);
-        try block.lockRegularImage(fd);
+        try block.lockRegularImageMode(fd, std.mem.span(path), writable, try block.lockDeadline());
         if ((try block.geometry(fd, 512)).size != 1) return error.InvalidSimulatedBootState;
         return .{ .kind = .simulated, .fd = fd, .id = try block.imageIdentity(fd) };
     }
@@ -184,16 +184,16 @@ pub fn apply(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []const
     return applyWithBoot(target, sec, journal, paths, stop, .{}, null, false);
 }
 
-pub fn applyWithBoot(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []const [*:0]const u8, stop: ?usize, backend: Boot, topology: ?[]const discovery.Disk, prepare_only: bool) !void {
-    return applyOperation(target, sec, journal, paths, stop, backend, topology, prepare_only, false);
+pub fn applyWithBoot(target: slot.Slot, sec: u32, journal: ?[*:0]const u8, paths: []const [*:0]const u8, stop: ?usize, backend: Boot, topology: ?[]const discovery.Disk, preview_only: bool) !void {
+    return applyOperation(target, sec, journal, paths, stop, backend, topology, preview_only, false);
 }
 
-pub fn markWithBoot(current: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []const [*:0]const u8, backend: Boot, topology: ?[]const discovery.Disk, prepare_only: bool) !void {
+pub fn markWithBoot(current: slot.Slot, sec: u32, journal: ?[*:0]const u8, paths: []const [*:0]const u8, backend: Boot, topology: ?[]const discovery.Disk, preview_only: bool) !void {
     if (backend.kind == .image) return error.NoBootBackend;
-    return applyOperation(current, sec, journal, paths, null, backend, topology, prepare_only, true);
+    return applyOperation(current, sec, journal, paths, null, backend, topology, preview_only, true);
 }
 
-fn applyOperation(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []const [*:0]const u8, stop: ?usize, backend: Boot, topology: ?[]const discovery.Disk, prepare_only: bool, mark: bool) !void {
+fn applyOperation(target: slot.Slot, sec: u32, journal: ?[*:0]const u8, paths: []const [*:0]const u8, stop: ?usize, backend: Boot, topology: ?[]const discovery.Disk, preview_only: bool, mark: bool) !void {
     // Register first so restoration runs after every fd/lock cleanup.
     var guard: ?signals.Guard = null;
     defer if (guard) |g| g.restore();
@@ -213,10 +213,10 @@ fn applyOperation(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []
     defer freeRegions(&regions);
     const deadline = try block.lockDeadline();
     for (paths, 0..) |path, index| {
-        const fd = block.open(path, (if (prepare_only) @as(c_int, 0) else 2) | block.o_nofollow);
+        const fd = block.open(path, (if (preview_only) @as(c_int, 0) else 2) | block.o_nofollow);
         if (fd < 0) return error.OpenFailed;
         errdefer _ = block.close(fd);
-        const geo = try deviceGeometry(fd, std.mem.span(path), sec, boot.kind, !prepare_only, deadline);
+        const geo = try deviceGeometry(fd, std.mem.span(path), sec, boot.kind, !preview_only, deadline);
         const info = try gpt.inspectFd(a, fd, geo);
         errdefer info.deinit(a);
         if (info.health() != .healthy) return error.GptNeedsAttention;
@@ -303,14 +303,23 @@ fn applyOperation(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []
             try block.checkMetadataRange(d.info.geometry, h.first, h.last, r.off, r.old.len);
         }
     }
-    if (!any_change and boot.initial == boot.target) { block.output(1, if (mark) "Running slot already successful; no changes needed.\n" else "No image changes needed.\n"); return; }
-    const jf = try persistJournal(journal, disks.items, regions, sec, boot);
-    defer _ = block.close(jf);
-    // The durable journal stays locked throughout the operation.
-    if (prepare_only) {
-        block.output(1, "Prepared journal; no GPT or Boot LU writes performed.\n");
+    if (preview_only) {
+        block.print("Preview: {s} slot {s}; Boot LU {d} -> {d}\n", .{if (mark) "mark" else "activate", @tagName(target), boot.initial, boot.target});
+        var changed_regions: usize = 0;
+        for (regions.items) |r| { if (!eq(r.old, r.new)) changed_regions += 1; }
+        block.print("Changed GPT regions: {d}\n", .{changed_regions});
+        if (!any_change and boot.initial == boot.target) block.output(1, "No changes needed.\n");
+        block.output(1, "PREVIEW ONLY: no writes or journal created. Use -w/--write to apply.\n");
         return;
     }
+    if (!any_change and boot.initial == boot.target) { block.output(1, if (mark) "Running slot already successful; no changes needed.\n" else "No image changes needed.\n"); return; }
+    const automatic = if (journal == null) try block.defaultJournal() else null;
+    defer if (automatic) |p| a.free(p);
+    const journal_path = journal orelse automatic.?.ptr;
+    const jf = try persistJournal(journal_path, disks.items, regions, sec, boot);
+    defer _ = block.close(jf);
+    block.print("Recovery journal: {s}\n", .{std.mem.span(journal_path)});
+    // The durable journal stays locked throughout the operation.
     for (regions.items) |r| try checkRegion(disks.items[r.disk].fd, r.off, r.old);
     if (boot.kind != .image and try boot.read() != boot.initial) return error.BootLunChanged;
     if (stop == 0) return error.InjectedStop;
@@ -482,7 +491,10 @@ pub fn rollbackWithBoot(journal: [*:0]const u8, paths: []const [*:0]const u8, ba
         block.output(1, "GPT and Boot LU rollback complete.\n");
         return;
     }
-    if (check_only) return error.InvalidArguments;
+    if (check_only) {
+        block.output(1, "Journal and current metadata recognized; no writes performed.\n");
+        return;
+    }
     guard = try signals.Guard.enter();
     errdefer block.output(2, "qsg: rollback incomplete; recovery journal retained; check before reboot\n");
     // Restore primary copy first (entries then header), then backup copy.

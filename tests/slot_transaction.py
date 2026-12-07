@@ -59,7 +59,7 @@ def read_parts(data, sec):
     return result
 
 def run(*args, rc=0, match=None):
-    p = subprocess.run([BIN, *map(str,args)], capture_output=True, text=True)
+    p = subprocess.run([BIN, *map(str,args), *(["-w"] if args[0] in ("switch-images","rollback-images","mark-image") else [])], capture_output=True, text=True)
     out = p.stdout + p.stderr
     assert p.returncode == rc and (match is None or match in out), (args,p.returncode,out)
     return out
@@ -270,7 +270,7 @@ with tempfile.TemporaryDirectory(prefix="qsg-lock-") as td:
     with paths[1].open("rb") as holder:
         fcntl.flock(holder, fcntl.LOCK_SH)
         start = time.monotonic()
-        proc = subprocess.Popen([BIN,"switch-images","b","--sector-size","512","--journal",str(journal),*map(str,paths)],
+        proc = subprocess.Popen([BIN,"-w","switch-images","b","--sector-size","512","--journal",str(journal),*map(str,paths)],
                                 stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
             time.sleep(0.5)
@@ -293,7 +293,7 @@ with tempfile.TemporaryDirectory(prefix="qsg-lock-") as td:
     with paths[1].open("rb") as holder:
         fcntl.flock(holder, fcntl.LOCK_SH)
         start = time.monotonic()
-        proc = subprocess.run([BIN,"switch-images","b","--sector-size","512","--journal",str(journal),*map(str,paths)],
+        proc = subprocess.run([BIN,"-w","switch-images","b","--sector-size","512","--journal",str(journal),*map(str,paths)],
                               capture_output=True,text=True,timeout=16)
         elapsed = time.monotonic()-start
         assert proc.returncode == 1 and "LockTimeout" in proc.stderr and str(paths[1]) in proc.stderr, proc.stderr
@@ -327,7 +327,7 @@ with tempfile.TemporaryDirectory(prefix="qsg-signal-") as td:
         return ["rollback-images",journal,"--boot-state",boot,*paths]
     def inject(args, sig):
         env = dict(os.environ, LD_PRELOAD=str(hook), QSG_TEST_SIGNAL_IMAGE=str(paths[0]), QSG_TEST_SIGNAL=str(int(sig)))
-        p = subprocess.run([BIN,*map(str,args)],env=env,capture_output=True,text=True,timeout=20)
+        p = subprocess.run([BIN,"-w",*map(str,args)],env=env,capture_output=True,text=True,timeout=20)
         assert p.returncode == -int(sig), (p.returncode,p.stdout,p.stderr)
         assert "TEST_SIGNAL_PENDING_AFTER_PWRITE" in p.stderr, p.stderr
         return p.stdout
@@ -348,7 +348,7 @@ with tempfile.TemporaryDirectory(prefix="qsg-signal-") as td:
     journal = root/"before-commit.qsg"
     with paths[1].open("rb") as holder:
         fcntl.flock(holder, fcntl.LOCK_SH)
-        p = subprocess.Popen([BIN,*map(str,combined_args(journal))],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        p = subprocess.Popen([BIN,"-w",*map(str,combined_args(journal))],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
             time.sleep(0.5)
             p.terminate()
@@ -372,3 +372,30 @@ with tempfile.TemporaryDirectory(prefix="qsg-signal-") as td:
     assert merged([p.read_bytes() for p in paths],512) == before
     assert boot.read_bytes() == b"2"
     print("PASS SIGTERM pending until mark finishes")
+
+# Public interface must never modify image metadata without explicit -w.
+with tempfile.TemporaryDirectory(prefix="qsg-cli-") as td:
+    root = pathlib.Path(td)
+    paths,orig = fixtures(root,4096)
+    boot = root/"boot-lun"
+    boot.write_bytes(b"1")
+    journal = root/"preview.qsg"
+    args = ["switch-images","b","--sector-size","4096","--journal",journal,"--boot-state",boot,*paths]
+    def raw(*argv, rc=0, match=None):
+        p = subprocess.run([BIN,*map(str,argv)],capture_output=True,text=True)
+        assert p.returncode == rc and (match is None or match in p.stdout+p.stderr), (argv,p.returncode,p.stdout,p.stderr)
+    raw(*args,match="PREVIEW ONLY")
+    assert not journal.exists() and boot.read_bytes() == b"1"
+    assert [p.read_bytes() for p in paths] == orig
+    raw("--write",*args,match="transaction complete")
+    after = [p.read_bytes() for p in paths]
+    mark = root/"mark-preview.qsg"
+    raw("mark-image","b","--sector-size","4096","--journal",mark,"--boot-state",boot,*paths,match="PREVIEW ONLY")
+    raw("rollback-images",journal,"--boot-state",boot,*paths,match="no writes performed")
+    assert not mark.exists() and boot.read_bytes() == b"2"
+    assert [p.read_bytes() for p in paths] == after
+    raw("rollback-images",journal,"--boot-state",boot,*paths,"-w",match="rollback complete")
+    assert [p.read_bytes() for p in paths] == orig and boot.read_bytes() == b"1"
+    raw("-w","current",rc=1,match="InvalidArguments")
+    raw("set-active","b","--apply","--journal",root/"old.qsg","--experimental",rc=1,match="InvalidArguments")
+    print("PASS CLI preview default, explicit write gate, and legacy write flag rejection")
