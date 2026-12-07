@@ -1,17 +1,108 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: zig version
       - run: zig build test -Doptimize=safe
       - run: zig build -Doptimize=safe
       - run: ./zig-out/bin/qsg --help
       - run: python3 tests/gpt_repair.py zig-out/bin/qsg
       - run: python3 tests/slot_transaction.py zig-out/bin/qsg
-      - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=safe
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: armv7
+            linkage: dynamic
+            target: arm-linux-gnueabihf.2.28
+            cpu: cortex_a7
+          - arch: armv7
+            linkage: static
+            target: arm-linux-musleabihf
+            cpu: cortex_a7
+          - arch: aarch64
+            linkage: dynamic
+            target: aarch64-linux-gnu.2.28
+            cpu: generic
+          - arch: aarch64
+            linkage: static
+            target: aarch64-linux-musl
+            cpu: generic
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build and verify ELF
+        env:
+          TARGET: ${{ matrix.target }}
+          CPU: ${{ matrix.cpu }}
+          LINKAGE: ${{ matrix.linkage }}
+          NAME: qsg-${{ matrix.arch }}-${{ matrix.linkage }}
+        run: |
+          zig build -Dtarget="$TARGET" -Dcpu="$CPU" -Doptimize=safe
+          mkdir -p dist
+          cp zig-out/bin/qsg "dist/$NAME"
+          file "dist/$NAME"
+          readelf -h "dist/$NAME"
+          readelf -l "dist/$NAME"
+          if [[ "$LINKAGE" == static ]]; then
+            ! readelf -l "dist/$NAME" | grep -q INTERP
+            ! readelf -d "dist/$NAME" | grep -q NEEDED
+          else
+            readelf -l "dist/$NAME" | grep -q INTERP
+            readelf -d "dist/$NAME" | grep -q NEEDED
+          fi
+      - name: Run image tests under QEMU
+        env:
+          ARCH: ${{ matrix.arch }}
+          LINKAGE: ${{ matrix.linkage }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user libc6-armhf-cross libc6-arm64-cross
+          case "$ARCH" in
+            armv7) emulator=qemu-arm; sysroot=/usr/arm-linux-gnueabihf ;;
+            aarch64) emulator=qemu-aarch64; sysroot=/usr/aarch64-linux-gnu ;;
+          esac
+          printf '#!/bin/sh\nexec %s -L %s "%s" "$@"\n' "$emulator" "$sysroot" "$PWD/dist/qsg-$ARCH-$LINKAGE" > "$RUNNER_TEMP/qsg"
+          chmod +x "$RUNNER_TEMP/qsg"
+          "$RUNNER_TEMP/qsg" --help
+          python3 tests/gpt_repair.py "$RUNNER_TEMP/qsg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qsg-${{ matrix.arch }}-${{ matrix.linkage }}
+          path: dist/qsg-${{ matrix.arch }}-${{ matrix.linkage }}
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qsg-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum qsg-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" qsg-* SHA256SUMS --verify-tag --generate-notes

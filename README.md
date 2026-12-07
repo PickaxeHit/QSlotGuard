@@ -38,7 +38,8 @@ For a standalone, statically linked AArch64 Linux executable:
 zig build -Dtarget=aarch64-linux-musl -Doptimize=safe
 ```
 
-For ARMv7, use `arm-linux-musleabihf` with `-Dcpu=cortex_a7`. Static linking does not
+For ARMv7, use `arm-linux-musleabihf` with `-Dcpu=cortex_a7`. Tagged releases include glibc-linked dynamic and musl-linked static binaries
+for both ARM architectures, with SHA-256 checksums. Static linking does not
 remove the kernel and device-access requirements.
 
 ## Quick start
@@ -248,7 +249,8 @@ default and reject non-regular targets.
 Tests cover both GPT sector sizes, damaged-copy detection and recovery,
 A/B transitions, idempotence, journal validation, interrupted transactions,
 lock contention, termination signals and explicit write gating. GitHub
-Actions runs the native test suite and an AArch64 musl cross-build.
+Actions runs the native test suite and verifies both dynamic and static ARM
+builds with QEMU image tests.
 
 ## References
 
