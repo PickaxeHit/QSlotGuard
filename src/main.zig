@@ -12,10 +12,12 @@ const help =
     \\  qsg current
     \\  qsg status [--sector-size 512|4096] [DISK...]
     \\  qsg verify [--sector-size 512|4096] [DISK...]
+    \\  qsg repair [--sector-size 512|4096] [DISK...]   (diagnose only)
+    \\  qsg repair-image [--sector-size 512|4096] IMAGE (regular file only)
     \\  qsg ufs [BSG_DEVICE]
     \\  qsg set-active a|b [DISK...]       (plan only)
     \\  qsg mark-successful [DISK...]      (plan only; alias -m)
-    \\No device writes are implemented.
+    \\No block-device or UFS writes are implemented.
     \\
 ;
 
@@ -54,10 +56,12 @@ fn run(args: []const [*:0]const u8) !void {
         }
         return;
     }
+    const repair = eq(cmd, "repair");
+    const repair_image = eq(cmd, "repair-image");
     const active = eq(cmd, "set-active");
     const mark = eq(cmd, "mark-successful") or eq(cmd, "-m");
     const status = eq(cmd, "status");
-    if (!active and !mark and !status and !eq(cmd, "verify")) return error.InvalidArguments;
+    if (!repair and !repair_image and !active and !mark and !status and !eq(cmd, "verify")) return error.InvalidArguments;
     var start: usize = 1;
     var target: ?slot.Slot = null;
     if (active) {
@@ -72,15 +76,39 @@ fn run(args: []const [*:0]const u8) !void {
         sector = try std.fmt.parseInt(u32, std.mem.span(args[start+1]), 10);
         start += 2;
     }
+    if (repair_image) {
+        if (args.len - start != 1) return error.InvalidArguments;
+        return repairImage(args[start], sector);
+    }
     var auto_dev: ?discovery.Device = null;
     defer if (auto_dev) |*dev| dev.deinit(a);
     if (start == args.len) auto_dev = try discovery.discover(a);
     var all: std.ArrayList(gpt.Part) = .empty;
     defer all.deinit(a);
     const count = if (auto_dev) |dev| dev.disks.items.len else args.len - start;
+    var repair_failures: usize = 0;
     for (0..count) |i| {
         const disk = if (auto_dev) |dev| dev.disks.items[i].path.ptr else args[start + i];
         const boot_lun: ?u8 = if (auto_dev) |dev| dev.disks.items[i].boot_lun else null;
+        if (repair) {
+            const inspection = gpt.inspect(a, disk, sector) catch |err| {
+                block.print("{s}: inspection failed: {s}\n", .{std.mem.span(disk), @errorName(err)});
+                repair_failures += 1;
+                continue;
+            };
+            defer inspection.deinit(a);
+            reportHealth(disk, inspection);
+            const plan = gpt.recovery(inspection) catch |err| {
+                block.print("  no repair candidate: {s}\n", .{@errorName(err)});
+                repair_failures += 1;
+                continue;
+            };
+            if (plan) |r| {
+                reportRecovery(r);
+                repair_failures += 1;
+            }
+            continue;
+        }
         const parts = gpt.load(a, disk, sector) catch |err| {
             block.print("{s}: {s}\n", .{std.mem.span(disk), @errorName(err)});
             return err;
@@ -96,6 +124,11 @@ fn run(args: []const [*:0]const u8) !void {
             try all.append(a, p);
         }
         block.print("{s}: GPT primary/backup CRC and entries OK ({d} partitions)\n", .{std.mem.span(disk), parts.len});
+    }
+    if (repair) {
+        block.output(1, "DIAGNOSIS ONLY: no writes performed.\n");
+        if (repair_failures != 0) return error.GptNeedsAttention;
+        return;
     }
     var warnings: usize = 0;
     var boot_pair: ?slot.Pair = null;
@@ -188,3 +221,43 @@ fn run(args: []const [*:0]const u8) !void {
 }
 
 fn eq(x: []const u8, y: []const u8) bool { return std.mem.eql(u8, x, y); }
+
+fn reportHealth(path: [*:0]const u8, i_: gpt.Inspection) void {
+    block.print("{s}: {s}; primary={s}, backup={s}\n", .{
+        std.mem.span(path), @tagName(i_.health()),
+        if (i_.primary.reason) |e| @errorName(e) else "valid",
+        if (i_.backup.reason) |e| @errorName(e) else "valid",
+    });
+}
+
+fn reportRecovery(r: gpt.Recovery) void {
+    block.print("  recovery candidate: header LBA {d}, entries LBA {d}, {d} bytes\n", .{
+        r.header_lba, r.table_lba, r.entries.len,
+    });
+}
+
+fn repairImage(path: [*:0]const u8, sector: u32) !void {
+    // Explicit opt-in for a regular image only. Never write to a block device.
+    const fd = block.open(path, 2);
+    if (fd < 0) return error.OpenFailed;
+    defer _ = block.close(fd);
+    try block.lockRegularImage(fd);
+    const geometry = try block.geometry(fd, sector);
+    const before = try gpt.inspectFd(a, fd, geometry);
+    defer before.deinit(a);
+    reportHealth(path, before);
+    const r = (try gpt.recovery(before)) orelse {
+        block.output(1, "No repair needed.\n");
+        return;
+    };
+    reportRecovery(r);
+    // The valid copy is never changed. Persist entries before publishing header.
+    try block.writeImageAt(fd, r.entries, r.table_lba * geometry.sector);
+    try block.syncImage(fd);
+    try block.writeImageAt(fd, r.header[0..geometry.sector], r.header_lba * geometry.sector);
+    try block.syncImage(fd);
+    const after = try gpt.inspectFd(a, fd, geometry);
+    defer after.deinit(a);
+    if (after.health() != .healthy) return error.RepairReadbackFailed;
+    block.output(1, "Image repaired; both GPT copies verified.\n");
+}

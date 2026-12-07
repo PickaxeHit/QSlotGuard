@@ -64,3 +64,33 @@ pub fn geometry(fd: c_int, image_sector: u32) !Geometry {
     if (image_sector != 512 and image_sector != 4096) return error.UnsupportedSectorSize;
     return .{ .sector = image_sector, .size = @intCast(end) };
 }
+
+extern "c" fn statx(fd: c_int, path: [*:0]const u8, flags: c_int, mask: c_uint, buf: *[256]u8) c_int;
+extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+extern "c" fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: i64) isize;
+extern "c" fn fsync(fd: c_int) c_int;
+
+pub fn lockRegularImage(fd: c_int) !void {
+    // statx: stx_mask at 0, stx_mode at 28; AT_EMPTY_PATH, STATX_TYPE.
+    var st: [256]u8 align(8) = @splat(0);
+    if (statx(fd, "", 0x1000, 1, &st) != 0) return error.StatFailed;
+    if (std.mem.readInt(u32, st[0..4], .little) & 1 == 0 or
+        std.mem.readInt(u16, st[28..30], .little) & 0xf000 != 0x8000)
+        return error.NotRegularImage;
+    if (flock(fd, 2 | 4) != 0) return error.ImageLocked;
+}
+
+pub fn writeImageAt(fd: c_int, bytes: []const u8, offset: u64) !void {
+    if (offset > std.math.maxInt(i64) or bytes.len > @as(u64, std.math.maxInt(i64)) - offset)
+        return error.OffsetOverflow;
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = pwrite(fd, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
+        if (n <= 0) return error.WriteFailed;
+        done += @intCast(n);
+    }
+}
+
+pub fn syncImage(fd: c_int) !void {
+    if (fsync(fd) != 0) return error.SyncFailed;
+}
