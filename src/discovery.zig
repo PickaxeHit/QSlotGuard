@@ -34,7 +34,7 @@ fn next(dir: *Dir) !?[]const u8 {
 }
 
 fn canonical(a: Allocator, path: []const u8) ![]u8 {
-    const z = try a.dupeZ(u8, path);
+    const z = try a.dupeSentinel(u8, path, 0);
     defer a.free(z);
     var buf: [4096]u8 = undefined;
     const ptr = realpath(z.ptr, &buf) orelse return error.SysfsResolveFailed;
@@ -88,7 +88,7 @@ pub fn discover(a: Allocator) !Device {
         errdefer a.free(host);
         const dev = try std.fmt.allocPrint(a, "/dev/bsg/{s}", .{name});
         defer a.free(dev);
-        found = .{ .bsg = try a.dupeZ(u8, dev), .host = host };
+        found = .{ .bsg = try a.dupeSentinel(u8, dev, 0), .host = host };
     }
     var d = found orelse return error.NoUfsBsg;
     found = null;
@@ -106,7 +106,7 @@ pub fn discover(a: Allocator) !Device {
         if (!belongs(d.host, path)) continue;
         const attr = try std.fmt.allocPrint(a, "{s}/unit_descriptor/boot_lun_id", .{path});
         defer a.free(attr);
-        const z = try a.dupeZ(u8, attr);
+        const z = try a.dupeSentinel(u8, attr, 0);
         defer a.free(z);
         var buf: [64]u8 = undefined;
         const id = try parseBootId(try block.readText(z.ptr, &buf));
@@ -114,7 +114,7 @@ pub fn discover(a: Allocator) !Device {
         if (id == 2) boot_b += 1;
         const dev = try std.fmt.allocPrint(a, "/dev/{s}", .{name});
         defer a.free(dev);
-        const disk_path = try a.dupeZ(u8, dev);
+        const disk_path = try a.dupeSentinel(u8, dev, 0);
         errdefer a.free(disk_path);
         try d.disks.append(a, .{ .path = disk_path, .boot_lun = id });
     }
