@@ -64,8 +64,10 @@ pub fn readBootLun(path: [*:0]const u8) !u32 {
     const fd = block.open(path, 0 | block.o_nofollow);
     if (fd < 0) return error.OpenFailed;
     defer _ = block.close(fd);
-    return query(fd, null);
+    return readBootLunFd(fd);
 }
+
+pub fn readBootLunFd(fd: c_int) !u32 { return query(fd, null); }
 
 // Only called by an explicitly authorized transaction after GPT readback.
 // Compare-and-set is a userspace guard, not an atomic device operation.
@@ -75,6 +77,10 @@ pub fn writeBootLun(path: [*:0]const u8, expected: u32, target: u32) !void {
     const fd = block.open(path, 2 | block.o_nofollow);
     if (fd < 0) return error.OpenFailed;
     defer _ = block.close(fd);
+    return writeBootLunFd(fd, expected, target);
+}
+
+pub fn writeBootLunFd(fd: c_int, expected: u32, target: u32) !void {
     return transition(fd, expected, target, query);
 }
 

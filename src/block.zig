@@ -193,3 +193,12 @@ pub fn writeBlockMetadata(fd: c_int, g: Geometry, first: u64, last: u64, off: u6
     try writeImageAt(fd, bytes, off);
     try syncImage(fd);
 }
+
+// For an already discovered BSG node; no ioctl is issued here.
+pub fn charIdentity(fd: c_int) ![16]u8 {
+    const st = try statFd(fd);
+    if (std.mem.readInt(u16, st[28..30], .little) & 0xf000 != 0x2000) return error.NotCharDevice;
+    var id: [16]u8 = @splat(0);
+    @memcpy(id[0..8], st[128..136]);
+    return id;
+}
