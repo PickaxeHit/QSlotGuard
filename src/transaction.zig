@@ -405,7 +405,7 @@ pub fn rollbackWithBoot(journal: [*:0]const u8, paths: []const [*:0]const u8, ba
         const fd = block.open(path, (if (check_only) @as(c_int, 0) else 2) | block.o_nofollow);
         if (fd < 0) return error.OpenFailed;
         errdefer _ = block.close(fd);
-        const geo = try deviceGeometry(fd, sec, boot.kind);
+        const geo = try deviceGeometry(fd, std.mem.span(path), sec, boot.kind, !check_only, deadline);
         if (!eq(&(try identity(fd, boot.kind)), id) or geo.size != expected_size) return error.ImageIdentityMismatch;
         try guids.append(a, guid);
         try sizes.append(a, expected_size);
