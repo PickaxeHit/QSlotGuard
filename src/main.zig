@@ -26,6 +26,8 @@ const help =
     \\  qsg set-active a|b --prepare --journal FILE
     \\  qsg set-active a|b --apply --journal FILE --experimental
     \\  qsg recover --journal FILE [--apply --experimental]
+    \\  qsg -m --apply --journal FILE --experimental
+    \\  qsg mark-image a|b --sector-size N --journal FILE --boot-state FILE IMAGE...
     \\Live apply is experimental; OEM policy is not Lenovo-verified.
     \\
 ;
@@ -104,6 +106,34 @@ fn run(args: []const [*:0]const u8) !void {
         const boot = try transaction.Boot.openLive(dev.bsg.ptr);
         defer boot.close();
         return transaction.rollbackWithBoot(args[2], paths, boot, !apply);
+    }
+    if ((eq(cmd, "-m") or eq(cmd, "mark-successful")) and args.len >= 2 and (eq(std.mem.span(args[1]), "--apply") or eq(std.mem.span(args[1]), "--prepare"))) {
+        const prepare = eq(std.mem.span(args[1]), "--prepare");
+        if ((prepare and args.len != 4) or (!prepare and args.len != 5)) return error.InvalidArguments;
+        if (!eq(std.mem.span(args[2]), "--journal")) return error.InvalidArguments;
+        if (!prepare and !eq(std.mem.span(args[4]), "--experimental")) return error.InvalidArguments;
+        const current = try slot.current();
+        var dev = try discovery.discover(a);
+        defer dev.deinit(a);
+        const paths = try a.alloc([*:0]const u8, dev.disks.items.len);
+        defer a.free(paths);
+        for (dev.disks.items, 0..) |d,i| paths[i] = d.path.ptr;
+        const fd = block.open(paths[0], 0 | block.o_nofollow);
+        if (fd < 0) return error.OpenFailed;
+        defer _ = block.close(fd);
+        const geo = try block.blockGeometry(fd);
+        const boot = try transaction.Boot.openLive(dev.bsg.ptr);
+        defer boot.close();
+        return transaction.markWithBoot(current, geo.sector, args[3], paths, boot, dev.disks.items, prepare);
+    }
+    if (eq(cmd, "mark-image")) {
+        if (args.len < 9 or !eq(std.mem.span(args[2]), "--sector-size") or !eq(std.mem.span(args[4]), "--journal") or !eq(std.mem.span(args[6]), "--boot-state")) return error.InvalidArguments;
+        const name = std.mem.span(args[1]);
+        const current: slot.Slot = if (eq(name,"a")) .a else if (eq(name,"b")) .b else return error.InvalidArguments;
+        const sec = try std.fmt.parseInt(u32, std.mem.span(args[3]), 10);
+        const boot = try transaction.Boot.openSimulated(args[7]);
+        defer boot.close();
+        return transaction.markWithBoot(current, sec, args[5], args[8..], boot, null, false);
     }
     if (eq(cmd, "set-active") and args.len >= 3 and (eq(std.mem.span(args[2]), "--prepare") or eq(std.mem.span(args[2]), "--apply"))) {
         const prepare = eq(std.mem.span(args[2]), "--prepare");

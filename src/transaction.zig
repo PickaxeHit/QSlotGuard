@@ -184,6 +184,15 @@ pub fn apply(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []const
 }
 
 pub fn applyWithBoot(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []const [*:0]const u8, stop: ?usize, backend: Boot, topology: ?[]const discovery.Disk, prepare_only: bool) !void {
+    return applyOperation(target, sec, journal, paths, stop, backend, topology, prepare_only, false);
+}
+
+pub fn markWithBoot(current: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []const [*:0]const u8, backend: Boot, topology: ?[]const discovery.Disk, prepare_only: bool) !void {
+    if (backend.kind == .image) return error.NoBootBackend;
+    return applyOperation(current, sec, journal, paths, null, backend, topology, prepare_only, true);
+}
+
+fn applyOperation(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []const [*:0]const u8, stop: ?usize, backend: Boot, topology: ?[]const discovery.Disk, prepare_only: bool, mark: bool) !void {
     var boot = backend;
     if (boot.kind == .live and (topology == null or topology.?.len != paths.len or stop != null)) return error.InvalidArguments;
     if (paths.len == 0 or paths.len > 32) return error.InvalidArguments;
@@ -240,6 +249,15 @@ pub fn applyWithBoot(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths:
         boot.target = if (target == .a) 1 else 2;
         if (boot.initial != @as(u32, if (ba.part.active()) 1 else 2)) return error.BootLunActiveMismatch;
     }
+    if (mark) {
+        // Mark only the actual running boot partition, and only when the
+        // GPT and hardware Boot LU still select that slot.
+        const selected = if (target == .a) ba else bb;
+        if (!selected.part.active() or boot.initial != boot.target) return error.RunningSlotNotActive;
+        if (selected.part.boot_lun) |id| if (id != 0) return error.InvalidBootPair;
+        const attrs = try slot.markSuccessful(selected.part.attrs);
+        try updateEntry(changed.items[selected.disk], disks.items[selected.disk].info.primary.copy.?.header, selected.part, selected.part.guid, attrs);
+    } else {
     for (parts.items) |p| {
         const n = p.part.label();
         if (!std.mem.endsWith(u8, n, "_a") and !std.mem.endsWith(u8, n, "_b")) continue;
@@ -260,6 +278,7 @@ pub fn applyWithBoot(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths:
         try updateEntry(changed.items[p.disk], disks.items[p.disk].info.primary.copy.?.header, p.part, plan.guids[0], plan.attrs[0]);
         try updateEntry(changed.items[q.disk], disks.items[q.disk].info.primary.copy.?.header, q.part, plan.guids[1], plan.attrs[1]);
     }
+    }
     // Prepare every new table before writing any image.
     for (disks.items, 0..) |d, i| {
         const entries = changed.items[i];
@@ -279,7 +298,7 @@ pub fn applyWithBoot(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths:
             try block.checkMetadataRange(d.info.geometry, h.first, h.last, r.off, r.old.len);
         }
     }
-    if (!any_change and boot.initial == boot.target) { block.output(1, "No image changes needed.\n"); return; }
+    if (!any_change and boot.initial == boot.target) { block.output(1, if (mark) "Running slot already successful; no changes needed.\n" else "No image changes needed.\n"); return; }
     const jf = try persistJournal(journal, disks.items, regions, sec, boot);
     defer _ = block.close(jf);
     // The durable journal stays locked throughout the operation.
@@ -304,6 +323,11 @@ pub fn applyWithBoot(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths:
         if (now.health() != .healthy or !eq(now.primary.copy.?.entries, changed.items[i])) return error.TransactionReadbackFailed;
     }
     if (boot.kind != .image) {
+        if (mark) {
+            if (try boot.read() != boot.initial) return error.BootLunChanged;
+            block.output(1, "Running slot marked successful; GPT verified, Boot LU unchanged.\n");
+            return;
+        }
         try boot.change(boot.initial, boot.target);
         if (stop == regions.items.len+1) return error.InjectedStop;
         if (try boot.read() != boot.target) return error.BootLunReadbackMismatch;

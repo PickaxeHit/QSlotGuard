@@ -229,3 +229,32 @@ for sec in (512,4096):
         undo(journal)
         print(f"PASS {sec} Boot LU mismatch and identity refusal")
 print("All combined GPT + Boot LU transaction tests passed")
+
+# Mark the booted slot only; no Type GUID, retry or Boot LU change.
+for sec in (512,4096):
+    with tempfile.TemporaryDirectory(prefix="qsg-mark-") as td:
+        root = pathlib.Path(td)
+        paths,orig = fixtures(root,sec)
+        boot = root/"boot-lun"
+        boot.write_bytes(b"1")
+        run("switch-images","b","--sector-size",sec,"--journal",root/"switch.qsg","--boot-state",boot,*paths)
+        before = [p.read_bytes() for p in paths]
+        def mark(target,name,rc=0,match=None):
+            return run("mark-image",target,"--sector-size",sec,"--journal",root/name,"--boot-state",boot,*paths,rc=rc,match=match)
+        mark("a","wrong.qsg",rc=1,match="RunningSlotNotActive")
+        assert not (root/"wrong.qsg").exists()
+        assert [p.read_bytes() for p in paths] == before
+        mark("b","mark.qsg",match="Running slot marked successful")
+        after = [p.read_bytes() for p in paths]
+        assert_metadata_only(before,after,sec)
+        expected = merged(before,sec)
+        p = expected["boot_b"]
+        expected["boot_b"] = (p[0], p[1] | (1<<54), *p[2:])
+        assert merged(after,sec) == expected
+        assert boot.read_bytes() == b"2"
+        mark("b","noop.qsg",match="already successful")
+        assert not (root/"noop.qsg").exists()
+        run("rollback-images",root/"mark.qsg","--boot-state",boot,*paths)
+        assert [p.read_bytes() for p in paths] == before
+        assert boot.read_bytes() == b"2"
+        print(f"PASS {sec} mark current slot, preserve metadata, idempotence and rollback")
