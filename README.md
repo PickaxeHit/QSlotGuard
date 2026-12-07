@@ -12,7 +12,7 @@ are protected by a durable recovery journal.
 
 - Tested hardware: Lenovo Legion Tab TB378FC (`zhiyu`), Snapdragon 8 Elite
   (SM8750), running Linux.
-- Supported build architectures: AArch64 and x86-64 Linux.
+- Release architectures: ARMv7 hard-float and AArch64 Linux. Native x86-64 Linux is supported for development and testing.
 - Supported GPT logical sector sizes: 512 and 4096 bytes.
 - Live operations require a kernel with UFS BSG support, access to the UFS BSG
   node and whole-LU block devices, and a discoverable running-slot suffix in
@@ -38,7 +38,7 @@ For a standalone, statically linked AArch64 Linux executable:
 zig build -Dtarget=aarch64-linux-musl -Doptimize=safe
 ```
 
-Use `x86_64-linux-musl` for an x86-64 static build. Static linking does not
+For ARMv7, use `arm-linux-musleabihf` with `-Dcpu=cortex_a7`. Static linking does not
 remove the kernel and device-access requirements.
 
 ## Quick start

@@ -2,13 +2,10 @@ const std = @import("std");
 const block = @import("block.zig");
 const Allocator = std.mem.Allocator;
 
-// Linux LP64 libc dirent ABI (aarch64 and x86_64).
+// DIR remains opaque; the C shim handles the libc dirent layout.
 const Dir = opaque {};
-const Dirent = extern struct {
-    ino: u64, off: i64, reclen: u16, kind: u8, name: [256]u8,
-};
 extern "c" fn opendir(path: [*:0]const u8) ?*Dir;
-extern "c" fn readdir(dir: *Dir) ?*Dirent;
+extern "c" fn qsg_readdir_name(dir: *Dir) ?[*:0]const u8;
 extern "c" fn closedir(dir: *Dir) c_int;
 extern "c" fn realpath(path: [*:0]const u8, result: [*]u8) ?[*:0]u8;
 extern "c" fn __errno_location() *c_int;
@@ -28,7 +25,7 @@ pub const Device = struct {
 
 fn next(dir: *Dir) !?[]const u8 {
     __errno_location().* = 0;
-    if (readdir(dir)) |e| return std.mem.sliceTo(&e.name, 0);
+    if (qsg_readdir_name(dir)) |name| return std.mem.span(name);
     if (__errno_location().* != 0) return error.DirectoryReadFailed;
     return null;
 }

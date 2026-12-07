@@ -1,12 +1,13 @@
 const std = @import("std");
 
-// Linux LP64 libc ABI. Supported targets: x86_64 and aarch64.
-pub extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+// ABI-sensitive libc calls are implemented in linux_abi.c.
+extern "c" fn qsg_open(path: [*:0]const u8, flags: c_int, ...) c_int;
+pub const open = qsg_open;
 pub extern "c" fn close(fd: c_int) c_int;
 pub extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
-extern "c" fn pread(fd: c_int, buf: [*]u8, len: usize, offset: i64) isize;
+extern "c" fn qsg_pread(fd: c_int, buf: [*]u8, len: usize, offset: i64) isize;
 extern "c" fn read(fd: c_int, buf: [*]u8, len: usize) isize;
-extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
+extern "c" fn qsg_lseek(fd: c_int, offset: i64, whence: c_int) i64;
 extern "c" fn write(fd: c_int, buf: [*]const u8, len: usize) isize;
 
 pub fn output(fd: c_int, bytes: []const u8) void {
@@ -28,7 +29,7 @@ pub fn readAllAt(fd: c_int, bytes: []u8, offset: u64) !void {
         return error.OffsetOverflow;
     var done: usize = 0;
     while (done < bytes.len) {
-        const n = pread(fd, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
+        const n = qsg_pread(fd, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
         if (n < 0) return error.ReadFailed;
         if (n == 0) return error.UnexpectedEof;
         done += @intCast(n);
@@ -55,19 +56,19 @@ pub fn geometry(fd: c_int, image_sector: u32) !Geometry {
     var sector: c_int = 0;
     var size: u64 = 0;
     if (ioctl(fd, 0x1268, &sector) == 0) { // BLKSSZGET
-        if (ioctl(fd, 0x80081272, &size) != 0) return error.GeometryFailed; // BLKGETSIZE64
+        if (qsg_block_size(fd, &size) != 0) return error.GeometryFailed; // BLKGETSIZE64
         if (sector != 512 and sector != 4096) return error.UnsupportedSectorSize;
         return .{ .sector = @intCast(sector), .size = size };
     }
-    const end = lseek(fd, 0, 2);
+    const end = qsg_lseek(fd, 0, 2);
     if (end <= 0) return error.GeometryFailed;
     if (image_sector != 512 and image_sector != 4096) return error.UnsupportedSectorSize;
     return .{ .sector = image_sector, .size = @intCast(end) };
 }
 
-// Linux arm64 uses different open flag bits than x86_64.
-pub const o_directory: c_int = switch (@import("builtin").target.cpu.arch) { .aarch64 => 0x4000, .x86_64 => 0x10000, else => @compileError("unsupported open flags") };
-pub const o_nofollow: c_int = switch (@import("builtin").target.cpu.arch) { .aarch64 => 0x8000, .x86_64 => 0x20000, else => @compileError("unsupported open flags") };
+// ARM and AArch64 use different open flag bits than x86_64.
+pub const o_directory: c_int = switch (@import("builtin").target.cpu.arch) { .aarch64, .arm => 0x4000, .x86_64 => 0x10000, else => @compileError("unsupported open flags") };
+pub const o_nofollow: c_int = switch (@import("builtin").target.cpu.arch) { .aarch64, .arm => 0x8000, .x86_64 => 0x20000, else => @compileError("unsupported open flags") };
 extern "c" fn syscall(number: c_long, ...) c_long;
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 extern "c" fn __errno_location() *c_int;
@@ -75,18 +76,18 @@ extern "c" fn mkdir(path: [*:0]const u8, mode: c_uint) c_int;
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 extern "c" fn geteuid() c_uint;
 
-const Timespec = extern struct { sec: i64, nsec: i64 };
-extern "c" fn clock_gettime(clock: c_int, ts: *Timespec) c_int;
-extern "c" fn clock_nanosleep(clock: c_int, flags: c_int, request: *const Timespec, remain: ?*Timespec) c_int;
+extern "c" fn qsg_monotonic_ns(ns: *u64) c_int;
+extern "c" fn qsg_sleep_until(ns: u64) c_int;
+extern "c" fn qsg_block_size(fd: c_int, size: *u64) c_int;
 
 const ns_per_second: u64 = 1_000_000_000;
 pub const lock_timeout_ns: u64 = 10 * ns_per_second;
 const lock_interval_ns: u64 = 100_000_000;
 
 fn monotonicNs() !u64 {
-    var ts: Timespec = undefined;
-    if (clock_gettime(1, &ts) != 0) return error.MonotonicClockFailed;
-    return @as(u64, @intCast(ts.sec)) * ns_per_second + @as(u64, @intCast(ts.nsec));
+    var ns: u64 = undefined;
+    if (qsg_monotonic_ns(&ns) != 0) return error.MonotonicClockFailed;
+    return ns;
 }
 
 pub fn lockDeadline() !u64 { return (try monotonicNs()) + lock_timeout_ns; }
@@ -99,8 +100,8 @@ fn lockMessage(path: []const u8, comptime fmt: []const u8, args: anytype) void {
     output(2, std.fmt.bufPrint(&buf, fmt, args) catch return);
 }
 
-// Linux LP64: LOCK_SH=1, LOCK_EX=2, LOCK_NB=4;
-// EAGAIN/EWOULDBLOCK=11, EINTR=4 on both supported architectures.
+// Linux: LOCK_SH=1, LOCK_EX=2, LOCK_NB=4;
+// EAGAIN/EWOULDBLOCK=11, EINTR=4 on the supported architectures.
 // Use a shared absolute monotonic deadline across a transaction's LU set.
 pub fn lockWithDeadline(fd: c_int, path: []const u8, exclusive: bool, deadline: u64) !void {
     const mode: c_int = (if (exclusive) @as(c_int, 2) else 1) | 4;
@@ -122,8 +123,7 @@ pub fn lockWithDeadline(fd: c_int, path: []const u8, exclusive: bool, deadline: 
             reported = true;
         }
         const wake = @min(deadline, now + lock_interval_ns);
-        const ts: Timespec = .{ .sec = @intCast(wake / ns_per_second), .nsec = @intCast(wake % ns_per_second) };
-        const sleep_error = clock_nanosleep(1, 1, &ts, null); // CLOCK_MONOTONIC, TIMER_ABSTIME
+        const sleep_error = qsg_sleep_until(wake);
         if (sleep_error != 0 and sleep_error != 4) {
             lockMessage(path, "lock retry sleep failed (errno={d})\n", .{sleep_error});
             return error.LockRetrySleepFailed;
@@ -131,7 +131,7 @@ pub fn lockWithDeadline(fd: c_int, path: []const u8, exclusive: bool, deadline: 
     }
 }
 
-extern "c" fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: i64) isize;
+extern "c" fn qsg_pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: i64) isize;
 extern "c" fn fsync(fd: c_int) c_int;
 
 fn statFd(fd: c_int) ![256]u8 {
@@ -141,6 +141,7 @@ fn statFd(fd: c_int) ![256]u8 {
     const nr: c_long = switch (@import("builtin").target.cpu.arch) {
         .x86_64 => 332,
         .aarch64 => 291,
+        .arm => 397,
         else => @compileError("unsupported statx ABI"),
     };
     const empty: [*:0]const u8 = "";
@@ -193,7 +194,7 @@ pub fn writeImageAt(fd: c_int, bytes: []const u8, offset: u64) !void {
         return error.OffsetOverflow;
     var done: usize = 0;
     while (done < bytes.len) {
-        const n = pwrite(fd, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
+        const n = qsg_pwrite(fd, bytes[done..].ptr, bytes.len - done, @intCast(offset + done));
         if (n <= 0) return error.WriteFailed;
         done += @intCast(n);
     }
@@ -209,7 +210,7 @@ pub fn blockGeometry(fd: c_int) !Geometry {
     if (std.mem.readInt(u16, st[28..30], .little) & 0xf000 != 0x6000) return error.NotBlockDevice;
     var sector: c_int = 0;
     var size: u64 = 0;
-    if (ioctl(fd, 0x1268, &sector) != 0 or ioctl(fd, 0x80081272, &size) != 0)
+    if (ioctl(fd, 0x1268, &sector) != 0 or qsg_block_size(fd, &size) != 0)
         return error.GeometryFailed;
     if (sector != 512 and sector != 4096) return error.UnsupportedSectorSize;
     const sec: u32 = @intCast(sector);

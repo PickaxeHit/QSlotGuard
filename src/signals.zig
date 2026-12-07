@@ -1,7 +1,7 @@
-// Linux LP64 libc sigset_t ABI (glibc and musl on x86_64/aarch64).
+// Linux libc sigset_t ABI (glibc and musl use 128 bytes).
 // QSG's transaction code runs synchronously on the main thread.
 const block = @import("block.zig");
-const SigSet = extern struct { words: [16]c_ulong };
+const SigSet = extern struct { words: [128 / @sizeOf(c_ulong)]c_ulong };
 extern "c" fn sigemptyset(set: *SigSet) c_int;
 extern "c" fn sigaddset(set: *SigSet, signal: c_int) c_int;
 extern "c" fn pthread_sigmask(how: c_int, set: ?*const SigSet, old: ?*SigSet) c_int;

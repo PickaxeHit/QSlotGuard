@@ -1,7 +1,7 @@
 const std = @import("std");
 const block = @import("block.zig");
 
-// Linux sg_io_v4 UAPI, LP64. Query UPIUs are byte arrays in wire order.
+// Linux sg_io_v4 UAPI (fixed-width fields). Query UPIUs are byte arrays in wire order.
 const SgIoV4 = extern struct {
     guard: i32 = 'Q', protocol: u32 = 0, subprotocol: u32 = 2,
     request_len: u32 = 0, request: u64 = 0, request_tag: u64 = 0,
