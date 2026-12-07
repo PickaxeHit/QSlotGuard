@@ -9,27 +9,21 @@ const signals = @import("signals.zig");
 const a = std.heap.c_allocator;
 
 const help =
-    \\qsg - Qualcomm slot metadata guard (read-only development build)
-    \\  qsg discover
-    \\  qsg current
-    \\  qsg status [--sector-size 512|4096] [DISK...]
-    \\  qsg verify [--sector-size 512|4096] [DISK...]
-    \\  qsg repair [--sector-size 512|4096] [DISK...]   (diagnose only)
-    \\  qsg repair-image [--sector-size 512|4096] IMAGE (regular file only)
-    \\  qsg ufs [BSG_DEVICE]
-    \\  qsg set-active a|b [DISK...]       (plan only)
-    \\  qsg mark-successful [DISK...]      (plan only; alias -m)
-    \\  qsg switch-images a|b --sector-size N --journal FILE [--stop-after N] IMAGE...
-    \\  qsg rollback-images JOURNAL IMAGE...
-    \\  qsg preflight                    (read-only live backend checks)
-    \\  qsg switch-images a|b --sector-size N --journal FILE --boot-state FILE [--stop-after N] IMAGE...
-    \\  qsg rollback-images JOURNAL --boot-state FILE IMAGE...
-    \\  qsg set-active a|b --prepare --journal FILE
-    \\  qsg set-active a|b --apply --journal FILE --experimental
-    \\  qsg recover --journal FILE [--apply --experimental]
-    \\  qsg -m --apply --journal FILE --experimental
-    \\  qsg mark-image a|b --sector-size N --journal FILE --boot-state FILE IMAGE...
-    \\Live apply is experimental; OEM policy is not Lenovo-verified.
+    \\qsg - Qualcomm slot metadata guard
+    \\  qsg                         Show running slot and A/B flags
+    \\  qsg -s|set-active [a|b] [-w] [--journal FILE]
+    \\  qsg -m|mark-successful [a|b] [-w] [--journal FILE]
+    \\  qsg recover --journal FILE [-w]
+    \\  qsg current | discover | status | verify | preflight | ufs
+    \\  qsg repair [--sector-size 512|4096] [DISK...] (diagnose only)
+    \\  qsg repair-image [--sector-size 512|4096] IMAGE [-w]
+    \\  qsg switch-images a|b --sector-size N --journal FILE [--boot-state FILE] [--stop-after N] IMAGE... [-w]
+    \\  qsg mark-image a|b --sector-size N --journal FILE --boot-state FILE IMAGE... [-w]
+    \\  qsg rollback-images JOURNAL [--boot-state FILE] IMAGE... [-w]
+    \\All modifying commands preview by default. -w/--write explicitly enables writes.
+    \\Default set-active target: opposite of the running slot. Mark: running slot only.
+    \\Live writes require root and retain a durable recovery journal (default /var/lib/qsg/).
+    \\SM8750 policy tested on zhiyu; other OEMs may differ.
     \\
 ;
 
@@ -44,8 +38,57 @@ pub export fn main(argc: c_int, argv: [*]const [*:0]const u8) c_int {
 }
 
 fn run(args: []const [*:0]const u8) !void {
-    if (args.len == 0) { block.output(1, help); return; }
+    var filtered: std.ArrayList([*:0]const u8) = .empty;
+    defer filtered.deinit(a);
+    var writable = false;
+    var value_next = false;
+    for (args) |arg| {
+        const s = std.mem.span(arg);
+        if (!value_next and (eq(s, "-w") or eq(s, "--write"))) {
+            if (writable) return error.InvalidArguments;
+            writable = true;
+            continue;
+        }
+        try filtered.append(a, arg);
+        if (value_next) {
+            value_next = false;
+        } else value_next = eq(s, "--journal") or eq(s, "--sector-size") or eq(s, "--boot-state") or eq(s, "--stop-after");
+    }
+    if (value_next) return error.InvalidArguments;
+    return dispatch(filtered.items, writable);
+}
+
+fn dispatch(args: []const [*:0]const u8, writable: bool) !void {
+    if (args.len == 0) {
+        if (writable) return error.InvalidArguments;
+        return summary();
+    }
     const cmd = std.mem.span(args[0]);
+    const set_active = eq(cmd, "-s") or eq(cmd, "set-active");
+    const mark_live = eq(cmd, "-m") or eq(cmd, "mark-successful");
+    if (writable and !set_active and !mark_live and !eq(cmd, "recover") and !eq(cmd, "repair-image") and !eq(cmd, "switch-images") and !eq(cmd, "mark-image") and !eq(cmd, "rollback-images")) return error.InvalidArguments;
+    if (set_active or mark_live) {
+        var target: ?slot.Slot = null;
+        var journal: ?[*:0]const u8 = null;
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const arg = std.mem.span(args[i]);
+            if (eq(arg, "--journal")) {
+                if (journal != null or i+1 >= args.len) return error.InvalidArguments;
+                i += 1;
+                journal = args[i];
+            } else if (eq(arg, "a") or eq(arg, "b")) {
+                if (target != null) return error.InvalidArguments;
+                target = if (eq(arg, "a")) .a else .b;
+            } else return error.InvalidArguments;
+        }
+        if (mark_live or target == null) {
+            const current = try slot.current();
+            if (mark_live and target != null and target.? != current) return error.RunningSlotNotActive;
+            target = if (mark_live) current else if (current == .a) .b else .a;
+        }
+        return liveOperation(target.?, mark_live, writable, journal);
+    }
     if (eq(cmd, "--help") or eq(cmd, "-h")) { block.output(1, help); return; }
     if (eq(cmd, "current")) {
         if (args.len != 1) return error.InvalidArguments;
@@ -97,76 +140,34 @@ fn run(args: []const [*:0]const u8) !void {
         return;
     }
     if (eq(cmd, "recover")) {
-        if (args.len != 3 and args.len != 5) return error.InvalidArguments;
-        if (!eq(std.mem.span(args[1]), "--journal")) return error.InvalidArguments;
-        const apply = args.len == 5 and eq(std.mem.span(args[3]), "--apply") and eq(std.mem.span(args[4]), "--experimental");
-        if (args.len == 5 and !apply) return error.InvalidArguments;
+        if (args.len != 3 or !eq(std.mem.span(args[1]), "--journal")) return error.InvalidArguments;
         var dev = try discovery.discover(a);
         defer dev.deinit(a);
         const paths = try a.alloc([*:0]const u8, dev.disks.items.len);
         defer a.free(paths);
         for (dev.disks.items, 0..) |d,i| paths[i] = d.path.ptr;
-        const boot = try transaction.Boot.openLive(dev.bsg.ptr, apply);
+        const boot = try transaction.Boot.openLive(dev.bsg.ptr, writable);
         defer boot.close();
-        return transaction.rollbackWithBoot(args[2], paths, boot, !apply);
-    }
-    if ((eq(cmd, "-m") or eq(cmd, "mark-successful")) and args.len >= 2 and (eq(std.mem.span(args[1]), "--apply") or eq(std.mem.span(args[1]), "--prepare"))) {
-        const prepare = eq(std.mem.span(args[1]), "--prepare");
-        if ((prepare and args.len != 4) or (!prepare and args.len != 5)) return error.InvalidArguments;
-        if (!eq(std.mem.span(args[2]), "--journal")) return error.InvalidArguments;
-        if (!prepare and !eq(std.mem.span(args[4]), "--experimental")) return error.InvalidArguments;
-        const current = try slot.current();
-        var dev = try discovery.discover(a);
-        defer dev.deinit(a);
-        const paths = try a.alloc([*:0]const u8, dev.disks.items.len);
-        defer a.free(paths);
-        for (dev.disks.items, 0..) |d,i| paths[i] = d.path.ptr;
-        const fd = block.open(paths[0], 0 | block.o_nofollow);
-        if (fd < 0) return error.OpenFailed;
-        defer _ = block.close(fd);
-        const geo = try block.blockGeometry(fd);
-        const boot = try transaction.Boot.openLive(dev.bsg.ptr, !prepare);
-        defer boot.close();
-        return transaction.markWithBoot(current, geo.sector, args[3], paths, boot, dev.disks.items, prepare);
+        return transaction.rollbackWithBoot(args[2], paths, boot, !writable);
     }
     if (eq(cmd, "mark-image")) {
         if (args.len < 9 or !eq(std.mem.span(args[2]), "--sector-size") or !eq(std.mem.span(args[4]), "--journal") or !eq(std.mem.span(args[6]), "--boot-state")) return error.InvalidArguments;
         const name = std.mem.span(args[1]);
         const current: slot.Slot = if (eq(name,"a")) .a else if (eq(name,"b")) .b else return error.InvalidArguments;
         const sec = try std.fmt.parseInt(u32, std.mem.span(args[3]), 10);
-        const boot = try transaction.Boot.openSimulated(args[7]);
+        const boot = try transaction.Boot.openSimulated(args[7], writable);
         defer boot.close();
-        return transaction.markWithBoot(current, sec, args[5], args[8..], boot, null, false);
-    }
-    if (eq(cmd, "set-active") and args.len >= 3 and (eq(std.mem.span(args[2]), "--prepare") or eq(std.mem.span(args[2]), "--apply"))) {
-        const prepare = eq(std.mem.span(args[2]), "--prepare");
-        if ((prepare and args.len != 5) or (!prepare and args.len != 6)) return error.InvalidArguments;
-        if (!eq(std.mem.span(args[3]), "--journal")) return error.InvalidArguments;
-        if (!prepare and !eq(std.mem.span(args[5]), "--experimental")) return error.InvalidArguments;
-        const name = std.mem.span(args[1]);
-        const target: slot.Slot = if (eq(name,"a")) .a else if (eq(name,"b")) .b else return error.InvalidArguments;
-        var dev = try discovery.discover(a);
-        defer dev.deinit(a);
-        const paths = try a.alloc([*:0]const u8, dev.disks.items.len);
-        defer a.free(paths);
-        for (dev.disks.items, 0..) |d,i| paths[i] = d.path.ptr;
-        const fd = block.open(paths[0], 0 | block.o_nofollow);
-        if (fd < 0) return error.OpenFailed;
-        defer _ = block.close(fd);
-        const geo = try block.blockGeometry(fd);
-        const boot = try transaction.Boot.openLive(dev.bsg.ptr, !prepare);
-        defer boot.close();
-        return transaction.applyWithBoot(target, geo.sector, args[4], paths, null, boot, dev.disks.items, prepare);
+        return transaction.markWithBoot(current, sec, args[5], args[8..], boot, null, !writable);
     }
     if (eq(cmd, "rollback-images")) {
         if (args.len < 3) return error.InvalidArguments;
         if (eq(std.mem.span(args[2]), "--boot-state")) {
             if (args.len < 5) return error.InvalidArguments;
-            const boot = try transaction.Boot.openSimulated(args[3]);
+            const boot = try transaction.Boot.openSimulated(args[3], writable);
             defer boot.close();
-            return transaction.rollbackWithBoot(args[1], args[4..], boot, false);
+            return transaction.rollbackWithBoot(args[1], args[4..], boot, !writable);
         }
-        return transaction.rollback(args[1], args[2..]);
+        return transaction.rollbackWithBoot(args[1], args[2..], .{}, !writable);
     }
     if (eq(cmd, "switch-images")) {
         if (args.len < 7) return error.InvalidArguments;
@@ -180,7 +181,7 @@ fn run(args: []const [*:0]const u8) !void {
         defer boot.close();
         if (eq(std.mem.span(args[first]), "--boot-state")) {
             if (args.len < first+3) return error.InvalidArguments;
-            boot = try transaction.Boot.openSimulated(args[first+1]);
+            boot = try transaction.Boot.openSimulated(args[first+1], writable);
             first += 2;
         }
         if (eq(std.mem.span(args[first]), "--stop-after")) {
@@ -188,22 +189,14 @@ fn run(args: []const [*:0]const u8) !void {
             stop = try std.fmt.parseInt(usize, std.mem.span(args[first+1]), 10);
             first += 2;
         }
-        return transaction.applyWithBoot(target, sec, args[5], args[first..], stop, boot, null, false);
+        if (stop != null and !writable) return error.InvalidArguments;
+        return transaction.applyWithBoot(target, sec, args[5], args[first..], stop, boot, null, !writable);
     }
     const repair = eq(cmd, "repair");
     const repair_image = eq(cmd, "repair-image");
-    const active = eq(cmd, "set-active");
-    const mark = eq(cmd, "mark-successful") or eq(cmd, "-m");
     const status = eq(cmd, "status");
-    if (!repair and !repair_image and !active and !mark and !status and !eq(cmd, "verify")) return error.InvalidArguments;
+    if (!repair and !repair_image and !status and !eq(cmd, "verify")) return error.InvalidArguments;
     var start: usize = 1;
-    var target: ?slot.Slot = null;
-    if (active) {
-        if (args.len < 2) return error.InvalidArguments;
-        const s = std.mem.span(args[1]);
-        target = if (eq(s, "a")) .a else if (eq(s, "b")) .b else return error.InvalidArguments;
-        start += 1;
-    } else if (mark) target = try slot.current();
     var sector: u32 = 512;
     if (start < args.len and eq(std.mem.span(args[start]), "--sector-size")) {
         if (start + 1 >= args.len) return error.InvalidArguments;
@@ -212,7 +205,7 @@ fn run(args: []const [*:0]const u8) !void {
     }
     if (repair_image) {
         if (args.len - start != 1) return error.InvalidArguments;
-        return repairImage(args[start], sector);
+        return repairImage(args[start], sector, writable);
     }
     var auto_dev: ?discovery.Device = null;
     defer if (auto_dev) |*dev| dev.deinit(a);
@@ -265,23 +258,6 @@ fn run(args: []const [*:0]const u8) !void {
         return;
     }
     var warnings: usize = 0;
-    var boot_pair: ?slot.Pair = null;
-    for (all.items) |p| {
-        if (!eq(p.label(), "boot_a")) continue;
-        for (all.items) |q| {
-            if (eq(q.label(), "boot_b")) boot_pair = .{ .a = p, .b = q };
-        }
-    }
-    if (active or mark) {
-        const bp = boot_pair orelse return error.MissingBootPair;
-        if (bp.a.active() == bp.b.active()) return error.AmbiguousBootActive;
-        if (auto_dev) |dev| {
-            const lun = try ufs.readBootLun(dev.bsg.ptr);
-            const expected: u32 = if (bp.a.active()) 1 else 2;
-            if (lun != expected) return error.BootLunActiveMismatch;
-            block.print("Boot LU: {d}; GPT active: {s}\n", .{lun, if (bp.a.active()) "a" else "b"});
-        }
-    }
     for (all.items) |p| {
         const name = p.label();
         if (status) {
@@ -316,41 +292,7 @@ fn run(args: []const [*:0]const u8) !void {
             warnings += 1;
             continue;
         }
-        if (active) {
-            const bp = boot_pair.?;
-            if (p.active() != pair.b.active() and p.active() != bp.a.active()) {
-                block.output(1, "  WARNING: active direction differs from boot; skipped\n");
-                warnings += 1;
-                continue;
-            }
-            const plan = slot.planActive(pair, target.?, eq(base, "boot")) catch |err| {
-                block.print("  WARNING: {s}\n", .{@errorName(err)});
-                warnings += 1;
-                continue;
-            };
-            if (plan.skipped) {
-                block.output(1, "  skipped: no active bit on either slot\n");
-                continue;
-            }
-            if (!eq(&plan.guids[0], &p.guid)) block.output(1, "  candidate: exchange type GUIDs\n");
-            if (plan.attrs[0] != p.attrs or plan.attrs[1] != pair.b.attrs)
-                block.print("  candidate: attrs A 0x{x:0>16} -> 0x{x:0>16}; B 0x{x:0>16} -> 0x{x:0>16}\n", .{p.attrs, plan.attrs[0], pair.b.attrs, plan.attrs[1]});
-        } else if (mark) {
-            // Only the boot pair is a candidate here; other per-partition flags
-            // need OEM differential evidence. Never infer flags from a name alone.
-            if (!eq(base, "boot") or p.boot_lun == null or pair.b.boot_lun == null) continue;
-            const selected = if (target.? == .a) p else pair.b;
-            if (!selected.active()) { warnings += 1; continue; }
-            const next = slot.markSuccessful(selected.attrs) catch {
-                block.print("  WARNING: unbootable {s}; refuse marking\n", .{selected.label()});
-                warnings += 1;
-                continue;
-            };
-            if (next != selected.attrs) block.print("  candidate: {s} attrs 0x{x} -> 0x{x} (policy unverified)\n", .{selected.label(), selected.attrs, next});
-        }
     }
-    if (active) block.print("Candidate Boot LU: {d}\n", .{@as(u32, if (target.? == .a) 1 else 2)});
-    if (active or mark) block.output(1, "PLAN ONLY: SM8750 candidate policy, not Lenovo-verified; no GPT or UFS writes performed.\n");
     if (warnings != 0) return error.PolicyWarnings;
 }
 
@@ -370,14 +312,14 @@ fn reportRecovery(r: gpt.Recovery) void {
     });
 }
 
-fn repairImage(path: [*:0]const u8, sector: u32) !void {
+fn repairImage(path: [*:0]const u8, sector: u32, writable: bool) !void {
     var guard: ?signals.Guard = null;
     defer if (guard) |g| g.restore();
     // Explicit opt-in for a regular image only. Never write to a block device.
-    const fd = block.open(path, 2);
+    const fd = block.open(path, (if (writable) @as(c_int, 2) else 0) | block.o_nofollow);
     if (fd < 0) return error.OpenFailed;
     defer _ = block.close(fd);
-    try block.lockRegularImage(fd);
+    try block.lockRegularImageMode(fd, std.mem.span(path), writable, try block.lockDeadline());
     const geometry = try block.geometry(fd, sector);
     const before = try gpt.inspectFd(a, fd, geometry);
     defer before.deinit(a);
@@ -387,6 +329,7 @@ fn repairImage(path: [*:0]const u8, sector: u32) !void {
         return;
     };
     reportRecovery(r);
+    if (!writable) { block.output(1, "PREVIEW ONLY: no writes performed. Use -w/--write to apply.\n"); return; }
     // The valid copy is never changed. Persist entries before publishing header.
     guard = try signals.Guard.enter();
     try block.writeImageAt(fd, r.entries, r.table_lba * geometry.sector);
@@ -401,4 +344,69 @@ fn repairImage(path: [*:0]const u8, sector: u32) !void {
     if (!eq(&source_before.raw, &source_after.raw) or !eq(source_before.entries, source_after.entries))
         return error.SourceCopyChanged;
     block.output(1, "Image repaired; both GPT copies verified.\n");
+}
+
+fn liveOperation(target: slot.Slot, mark: bool, writable: bool, journal: ?[*:0]const u8) !void {
+    var dev = try discovery.discover(a);
+    defer dev.deinit(a);
+    const paths = try a.alloc([*:0]const u8, dev.disks.items.len);
+    defer a.free(paths);
+    for (dev.disks.items, 0..) |d,i| paths[i] = d.path.ptr;
+    const fd = block.open(paths[0], 0 | block.o_nofollow);
+    if (fd < 0) return error.OpenFailed;
+    defer _ = block.close(fd);
+    const geo = try block.blockGeometry(fd);
+    const boot = try transaction.Boot.openLive(dev.bsg.ptr, writable);
+    defer boot.close();
+    if (mark) return transaction.markWithBoot(target, geo.sector, journal, paths, boot, dev.disks.items, !writable);
+    return transaction.applyWithBoot(target, geo.sector, journal, paths, null, boot, dev.disks.items, !writable);
+}
+
+fn printSlot(name: slot.Slot, part: gpt.Part) void {
+    const attrs = part.attrs;
+    block.print("Slot {s}: active={} successful={} unbootable={} retry={d} priority={d} attrs=0x{x:0>16}\n", .{
+        @tagName(name), part.active(), (attrs >> 54)&1 != 0, (attrs >> 55)&1 != 0, (attrs >> 51)&7, (attrs >> 48)&3, attrs,
+    });
+}
+
+fn summary() !void {
+    const running = try slot.current();
+    var dev = try discovery.discover(a);
+    defer dev.deinit(a);
+    var fds: std.ArrayList(c_int) = .empty;
+    defer { for (fds.items) |fd| _ = block.close(fd); fds.deinit(a); }
+    var ba: ?gpt.Part = null;
+    var bb: ?gpt.Part = null;
+    const deadline = try block.lockDeadline();
+    for (dev.disks.items) |d| {
+        const fd = block.open(d.path.ptr, 0 | block.o_nofollow);
+        if (fd < 0) return error.OpenFailed;
+        errdefer _ = block.close(fd);
+        const geo = try block.lockBlockDeviceMode(fd, d.path, false, deadline);
+        const info = try gpt.inspectFd(a, fd, geo);
+        defer info.deinit(a);
+        if (info.health() != .healthy) return error.GptNeedsAttention;
+        const p = info.primary.copy.?;
+        const parts = try gpt.parseParts(a, p.header, p.entries);
+        defer a.free(parts);
+        for (parts) |part| {
+            if (eq(part.label(), "boot_a")) {
+                if (ba != null) return error.DuplicateLabel;
+                ba = part;
+            }
+            if (eq(part.label(), "boot_b")) {
+                if (bb != null) return error.DuplicateLabel;
+                bb = part;
+            }
+        }
+        try fds.append(a, fd);
+    }
+    const pa = ba orelse return error.MissingBootPair;
+    const pb = bb orelse return error.MissingBootPair;
+    const lun = try ufs.readBootLun(dev.bsg.ptr);
+    block.print("Current slot: {s}\n", .{@tagName(running)});
+    printSlot(.a, pa);
+    printSlot(.b, pb);
+    block.print("Boot LU: {d}\n", .{lun});
+    if (pa.active() == pb.active() or lun != @as(u32, if (pa.active()) 1 else 2)) return error.BootLunActiveMismatch;
 }

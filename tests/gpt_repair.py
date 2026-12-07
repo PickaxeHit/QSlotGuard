@@ -43,7 +43,7 @@ def make_image(sec):
     return image, backup_table, first, last
 
 def invoke(command, sec, path, expected_rc, expected_text):
-    p = subprocess.run([BIN, command, "--sector-size", str(sec), str(path)],
+    p = subprocess.run([BIN, command, "--sector-size", str(sec), str(path), *(["--write"] if command == "repair-image" else [])],
                        capture_output=True, text=True)
     output = p.stdout + p.stderr
     assert p.returncode == expected_rc, (command, p.returncode, output)
