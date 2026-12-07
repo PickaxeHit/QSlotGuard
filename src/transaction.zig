@@ -414,6 +414,9 @@ pub fn rollbackWithBoot(journal: [*:0]const u8, paths: []const [*:0]const u8, ba
         for (0..count) |disk| {
             const geo: block.Geometry = .{ .sector = sec, .size = sizes.items[disk] };
             _ = try validateRecordedDisk(regions.items[disk*4..][0..4], disk, geo, guids.items[disk]);
+            const now = try gpt.inspectFd(a, fds.items[disk], geo);
+            defer now.deinit(a);
+            if (now.health() == .both_bad) return error.NoValidGpt;
         }
         if (check_only) {
             block.output(1, "Journal and current metadata recognized; no writes performed.\n");
@@ -474,6 +477,7 @@ pub fn rollbackWithBoot(journal: [*:0]const u8, paths: []const [*:0]const u8, ba
 
 fn validateRecordedDisk(rs: []const Region, disk: usize, geo: block.Geometry, guid: gpt.Guid) !gpt.Header {
     const sec: u64 = geo.sector;
+    if ((sec != 512 and sec != 4096) or geo.size % sec != 0 or geo.size / sec < 6) return error.BadJournal;
     const last = geo.size / sec - 1;
     for (rs) |r| {
         if (r.disk != disk or r.old.len != r.new.len) return error.BadJournal;

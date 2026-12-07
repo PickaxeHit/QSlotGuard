@@ -173,3 +173,59 @@ for sec in (512,4096):
         run("switch-images","b","--sector-size",sec,"--journal",root/"symlink.qsg",link,rc=1,match="OpenFailed")
         print(f"PASS {sec} all-LU preflight and non-regular/symlink targets rejected")
 print("All multi-image transaction tests passed")
+
+# A one-byte regular file emulates bBootLunEn; the same v2 journal and
+# sequencing are used by the live path.
+for sec in (512,4096):
+    with tempfile.TemporaryDirectory(prefix="qsg-boot-txn-") as td:
+        root = pathlib.Path(td)
+        paths,orig = fixtures(root,sec)
+        boot = root/"boot-lun"
+        boot.write_bytes(b"1")
+        def combined(target,journal,stop=None,rc=0,match=None):
+            args = ["switch-images",target,"--sector-size",sec,"--journal",journal,"--boot-state",boot]
+            if stop is not None:
+                args += ["--stop-after",stop]
+            return run(*args,*paths,rc=rc,match=match)
+        def undo(journal,rc=0,match="GPT and Boot LU rollback complete"):
+            return run("rollback-images",journal,"--boot-state",boot,*paths,rc=rc,match=match)
+        journal = root/"combined.qsg"
+        combined("b",journal,match="GPT and Boot LU transaction complete")
+        b = [p.read_bytes() for p in paths]
+        assert boot.read_bytes() == b"2"
+        assert_metadata_only(orig,b,sec)
+        assert merged(b,sec)["boot_b"][1] & ACTIVE
+        combined("b",root/"noop.qsg",match="No image changes needed")
+        assert not (root/"noop.qsg").exists()
+        combined("a",root/"return.qsg",match="GPT and Boot LU transaction complete")
+        assert boot.read_bytes() == b"1"
+        undo(root/"return.qsg")
+        assert boot.read_bytes() == b"2"
+        assert [p.read_bytes() for p in paths] == b
+        undo(journal)
+        assert boot.read_bytes() == b"1"
+        assert [p.read_bytes() for p in paths] == orig
+        print(f"PASS {sec} combined A-B-A, idempotence and rollback")
+        for stop in range(10):
+            journal = root/f"combined-stop-{stop}.qsg"
+            combined("b",journal,stop=stop,rc=1,match="InjectedStop")
+            assert boot.read_bytes() == (b"2" if stop == 9 else b"1")
+            undo(journal)
+            assert boot.read_bytes() == b"1"
+            assert [p.read_bytes() for p in paths] == orig
+            print(f"PASS {sec} combined checkpoint {stop}")
+        boot.write_bytes(b"2")
+        combined("b",root/"mismatch.qsg",rc=1,match="BootLunActiveMismatch")
+        assert [p.read_bytes() for p in paths] == orig
+        assert not (root/"mismatch.qsg").exists()
+        boot.write_bytes(b"1")
+        journal = root/"wrong-boot.qsg"
+        combined("b",journal,stop=9,rc=1,match="InjectedStop")
+        state = [p.read_bytes() for p in paths]
+        other = root/"other-boot"
+        other.write_bytes(b"2")
+        run("rollback-images",journal,"--boot-state",other,*paths,rc=1,match="BootIdentityMismatch")
+        assert [p.read_bytes() for p in paths] == state
+        undo(journal)
+        print(f"PASS {sec} Boot LU mismatch and identity refusal")
+print("All combined GPT + Boot LU transaction tests passed")
