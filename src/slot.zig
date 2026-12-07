@@ -20,7 +20,7 @@ pub fn mode(p: Pair) Mode {
     return .distinct;
 }
 
-// Read-only candidate policy based on SM8750 stock ABL differential observations.
+// Slot attribute policy follows Qualcomm ABL SetActiveSlot and SM8750 observations.
 // The placeholder GUID is descriptive, not authoritative for active identity.
 pub const active_mask: u64 = @as(u64, 1) << 50;
 pub const boot_byte_mask: u64 = @as(u64, 0xff) << 48;
@@ -45,13 +45,13 @@ pub fn planActive(p: Pair, target: Slot, is_boot: bool) !Plan {
         return out;
     }
     const current_active: Slot = if (aa) .a else .b;
-    if (current_active == target) return out;
+    if (current_active == target and !is_boot) return out;
     if (m == .boot_lu) {
         // Both physical boot LUs must retain their own usable firmware GUID.
         // Reject differing GUIDs until that platform's policy is established.
         if (!std.mem.eql(u8, &p.a.guid, &p.b.guid)) return error.UnknownBootLuGuidPolicy;
         if (is_boot) return error.InvalidPair;
-    } else {
+    } else if (current_active != target) {
         out.guids = .{ p.b.guid, p.a.guid };
     }
     const new: usize = if (target == .a) 0 else 1;

@@ -183,3 +183,19 @@ test "block write primitive rejects non-block targets before pwrite" {
     try std.testing.expectError(error.NotBlockDevice, block.lockBlockDevice(fd));
     try std.testing.expectError(error.InvalidGeometry, block.checkMetadataRange(.{.sector=4096,.size=0}, 6, 122, 4096, 4096));
 }
+
+test "reactivating boot slot resets retry and success without exchanging GUIDs" {
+    const p: gpt.Part = .{ .guid = @splat(1), .unique = @splat(2), .first = 1, .last = 2, .attrs = 0x10c4000000000001 };
+    var q = p;
+    q.guid = @splat(3);
+    q.attrs = 0x1071000000000002;
+    const plan = try slot.planActive(.{ .a = p, .b = q }, .a, true);
+    try std.testing.expectEqual(p.guid, plan.guids[0]);
+    try std.testing.expectEqual(q.guid, plan.guids[1]);
+    try std.testing.expectEqual(@as(u64, 0x103f000000000001), plan.attrs[0]);
+    try std.testing.expectEqual(@as(u64, 0x1072000000000002), plan.attrs[1]);
+    var active = p;
+    active.attrs = plan.attrs[0];
+    q.attrs = plan.attrs[1];
+    try std.testing.expectEqual(plan, try slot.planActive(.{ .a = active, .b = q }, .a, true));
+}

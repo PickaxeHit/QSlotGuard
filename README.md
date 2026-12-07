@@ -57,7 +57,11 @@ sudo qsg -m -w                  # Mark the running slot successful
 `set-active` changes the boot selection; it does not reboot the system.
 The default target is the opposite of the **running** slot, not the
 opposite of the currently selected next-boot slot. Repeating the command
-before reboot therefore does not toggle back.
+before reboot therefore does not toggle back. Activating any slot sets its
+priority to 3 and retry count to 7, sets Active, and clears Successful and
+Unbootable, including when the selected slot is already active. The other
+slot's priority becomes 2 and its Active bit is cleared; its other boot
+flags are preserved.
 
 Example status output:
 
@@ -74,7 +78,7 @@ Boot LU: 1
 | --- | --- |
 | `qsg` | Show the running slot, both boot partitions' flags and Boot LU. |
 | `qsg -s\|set-active [a\|b]` | Preview activating a slot. Defaults to the other running slot. |
-| `qsg -m\|mark-successful [a\|b]` | Preview marking the running slot successful. An explicit slot must match the running slot. |
+| `qsg -m\|mark-successful` | Preview marking the running slot successful. |
 | `qsg recover --journal FILE` | Validate a recovery journal against the current device state. |
 | `qsg current` | Print the running slot (`a` or `b`). |
 | `qsg discover` | Show the discovered UFS controller, BSG node and LU topology. |
@@ -96,8 +100,50 @@ Boot LU: 1
   image operations. Live block-device geometry is obtained from the kernel.
 
 The short and long command names may be mixed with either write flag.
-Combined short options such as `-sw` are not supported. The former
-`--apply`, `--experimental` and `--prepare` flags are not part of the interface.
+Combined short options such as `-sw` are not supported.
+
+## Boot success service
+
+After booting the selected slot, mark it successful once the system has
+reached an appropriate operational milestone. Until then, the bootloader may
+consume retry attempts and eventually fall back to a previously successful
+slot. `mark-successful` validates the running slot, GPT Active flag and Boot
+LU before setting Successful. An already successful slot is unchanged.
+
+Optional service files are provided in [contrib/](contrib/). They use
+`/usr/bin/qsg` (adjust the executable path for a local installation).
+Enable them only on compatible devices, after disabling any other service
+that writes slot metadata. The supplied services do not replace application-
+specific boot-health checks; systems that require additional checks should
+order the mark operation after them.
+
+### systemd
+
+```sh
+sudo install -Dm644 contrib/systemd/qsg-mark-successful.service \
+  /usr/lib/systemd/system/qsg-mark-successful.service
+sudo systemctl daemon-reload
+sudo systemctl enable qsg-mark-successful.service
+```
+
+The oneshot unit runs on normal multi-user boot after local filesystems are
+available. It does not run in the initramfs.
+
+### runit (Void Linux)
+
+```sh
+sudo install -Dm755 contrib/runit/qsg-mark-successful/run \
+  /etc/sv/qsg-mark-successful/run
+sudo install -Dm755 contrib/runit/qsg-mark-successful/finish \
+  /etc/sv/qsg-mark-successful/finish
+sudo ln -s /etc/sv/qsg-mark-successful /etc/runit/runsvdir/default/
+```
+
+The service performs one attempt when the default runlevel starts, then
+requests the down state without creating a persistent `down` file. It runs
+again on the next boot. Inspect errors and device state before manually
+retrying a failed operation. The default runlevel may already be active
+when the symlink is created.
 
 ## Recovery journal
 
@@ -207,6 +253,7 @@ Actions runs the native test suite and an AArch64 musl cross-build.
 ## References
 
 - [Android Qualcomm boot control HAL](https://android.googlesource.com/platform/hardware/qcom/bootctrl/)
+- [Qualcomm ABL slot attribute implementation](https://github.com/SHIFTPHONES/android_bootable_bootloader_edk2/blob/sos-3.x/QcomModulePkg/Library/BootLib/PartitionTableUpdate.c#L1379)
 - [Linux UFS documentation](https://www.kernel.org/doc/html/latest/scsi/ufs.html)
 - [UEFI specifications](https://uefi.org/specifications)
 - [linux-msm/qbootctl](https://github.com/linux-msm/qbootctl)

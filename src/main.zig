@@ -12,7 +12,7 @@ const help =
     \\qsg - Qualcomm slot metadata guard
     \\  qsg                         Show running slot and A/B flags
     \\  qsg -s|set-active [a|b] [-w] [--journal FILE]
-    \\  qsg -m|mark-successful [a|b] [-w] [--journal FILE]
+    \\  qsg -m|mark-successful [-w] [--journal FILE]
     \\  qsg recover --journal FILE [-w]
     \\  qsg current | discover | status | verify | preflight | ufs
     \\  qsg repair [--sector-size 512|4096] [DISK...] (diagnose only)
@@ -77,14 +77,13 @@ fn dispatch(args: []const [*:0]const u8, writable: bool) !void {
                 if (journal != null or i+1 >= args.len) return error.InvalidArguments;
                 i += 1;
                 journal = args[i];
-            } else if (eq(arg, "a") or eq(arg, "b")) {
+            } else if (set_active and (eq(arg, "a") or eq(arg, "b"))) {
                 if (target != null) return error.InvalidArguments;
                 target = if (eq(arg, "a")) .a else .b;
             } else return error.InvalidArguments;
         }
         if (mark_live or target == null) {
             const current = try slot.current();
-            if (mark_live and target != null and target.? != current) return error.RunningSlotNotActive;
             target = if (mark_live) current else if (current == .a) .b else .a;
         }
         return liveOperation(target.?, mark_live, writable, journal);

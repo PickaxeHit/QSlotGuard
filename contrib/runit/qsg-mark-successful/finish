@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stop supervision from restarting this one-shot task, even on failure.
+# The desired state is in-memory; the service starts again on the next boot.
+if [ "$1" != 0 ] || [ "$2" != 0 ]; then
+    printf 'qsg-mark-successful: failed (exit=%s, signal=%s)\n' "$1" "$2" >&2
+fi
+printf d > supervise/control

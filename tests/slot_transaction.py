@@ -405,3 +405,41 @@ assert "mark-successful" in run("--help")
 run("mark",rc=1,match="InvalidArguments")
 run("mark","-w",rc=1,match="InvalidArguments")
 print("PASS explicit mark-successful CLI spelling")
+
+# Reactivation follows the bootloader's set_active policy, even if the target
+# is already active. Successful is cleared; GUIDs and Boot LU stay unchanged.
+for sec in (512,4096):
+    with tempfile.TemporaryDirectory(prefix="qsg-reactivate-") as td:
+        root = pathlib.Path(td)
+        paths,orig = fixtures(root,sec)
+        boot = root/"boot-lun"
+        boot.write_bytes(b"1")
+        def activate(target,journal):
+            return run("switch-images",target,"--sector-size",sec,"--journal",journal,"--boot-state",boot,*paths)
+        def undo(journal):
+            return run("rollback-images",journal,"--boot-state",boot,*paths)
+        activate("b",root/"switch.qsg")
+        run("mark-image","b","--sector-size",sec,"--journal",root/"mark.qsg","--boot-state",boot,*paths)
+        before = [p.read_bytes() for p in paths]
+        expected = merged(before,sec)
+        old = expected["boot_b"]
+        assert old[1] & (1<<54)
+        expected["boot_b"] = (old[0],(old[1] & ~(0xff<<48)) | (0x3f<<48),*old[2:])
+        journal = root/"reactivate.qsg"
+        activate("b",journal)
+        after = [p.read_bytes() for p in paths]
+        assert merged(after,sec) == expected
+        assert_metadata_only(before,after,sec)
+        assert boot.read_bytes() == b"2"
+        assert journal.exists()
+        activate("b",root/"noop.qsg")
+        assert not (root/"noop.qsg").exists()
+        undo(journal)
+        assert [p.read_bytes() for p in paths] == before
+        assert boot.read_bytes() == b"2"
+        print(f"PASS {sec} active slot reinitialization and rollback")
+for cmd in ("-m","mark-successful"):
+    for target in ("a","b"):
+        run(cmd,target,rc=1,match="InvalidArguments")
+        run(cmd,target,"-w",rc=1,match="InvalidArguments")
+print("PASS successful-boot command argument validation")

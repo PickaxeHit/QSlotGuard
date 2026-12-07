@@ -1,0 +1,14 @@
+[Unit]
+Description=Mark the running boot slot successful
+After=local-fs.target
+RequiresMountsFor=/var/lib/qsg
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/qsg mark-successful --write
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+TimeoutStopSec=infinity
+
+[Install]
+WantedBy=multi-user.target
