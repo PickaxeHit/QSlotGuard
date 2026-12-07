@@ -72,3 +72,10 @@ test "boot LU classification depends on topology, not xbl prefix" {
     q.guid = gpt.inactive_guid;
     try std.testing.expectEqual(slot.Mode.placeholder, slot.mode(.{ .a = p, .b = q }));
 }
+
+test "Linux ABL systemd slot suffix and conflicts" {
+    try std.testing.expectEqual(@as(?slot.Slot, .b), try slot.parseSlot("quiet systemd.setenv=\"SLOT_SUFFIX=_b\""));
+    try std.testing.expectEqual(@as(?slot.Slot, .a), try slot.parseSlot("systemd.setenv=SLOT_SUFFIX=_a"));
+    try std.testing.expectEqual(@as(?slot.Slot, null), try slot.parseSlot("systemd.setenv=OTHER=value"));
+    try std.testing.expectError(error.ConflictingSlotSuffix, slot.parseSlot("androidboot.slot_suffix=_a systemd.setenv=\"SLOT_SUFFIX=_b\""));
+}
