@@ -1,72 +1,217 @@
 # QSlotGuard
 
-Qualcomm UFS A/B boot metadata inspection and maintenance, written in Zig.
+QSlotGuard (`qsg`) is a Linux command-line utility for inspecting and managing
+A/B boot-slot metadata on Qualcomm UFS devices. It operates on GPT entries and
+the UFS `bBootLunEn` attribute directly, without qbootctl, Android's boot HAL,
+or an ABL runtime service.
 
-## Build
+Changes are previewed by default. Actual writes require explicit opt-in and
+are protected by a durable recovery journal.
 
-Requires Zig 0.17.1.
+## Compatibility
 
-    zig build -Doptimize=safe
-    zig build -Dtarget=aarch64-linux-musl -Doptimize=safe
-    zig build test
+- Tested hardware: Lenovo Legion Tab TB378FC (`zhiyu`), Snapdragon 8 Elite
+  (SM8750), running Linux.
+- Supported build architectures: AArch64 and x86-64 Linux.
+- Supported GPT logical sector sizes: 512 and 4096 bytes.
+- Live operations require a kernel with UFS BSG support, access to the UFS BSG
+  node and whole-LU block devices, and a discoverable running-slot suffix in
+  the kernel command line or bootconfig.
 
-## CLI
+The slot policy has been exercised on zhiyu, including real A/B transitions
+and marking a successful boot. Other Qualcomm platforms and OEM bootloaders
+may use different metadata conventions. A valid GPT is not sufficient to
+establish compatibility with a particular bootloader.
 
-    sudo qsg                    # running slot, both boot flags, Boot LU
-    sudo qsg -s                 # preview activating opposite of running slot
-    sudo qsg -s b -w            # activate B
-    sudo qsg --write set-active # activate opposite of running slot
-    sudo qsg -m                 # preview marking running slot successful
-    sudo qsg mark-successful -w            # mark running slot successful
-    sudo qsg recover --journal FILE
-    sudo qsg recover --journal FILE -w
+## Build and install
 
-Only -w/--write enables metadata writes. Old --apply/--experimental/--prepare
-flags are removed. Mark never marks a non-running slot. All previews are
-read-only and create no journal. Actual live writes automatically store a
-root-only durable journal under /var/lib/qsg/txn-XXXXXX/transaction.qsg unless
---journal FILE supplies a fresh path. Human-readable output goes to stdout;
-errors go to stderr. Keep the journal accessible for recovery.
+Requires Zig 0.17.1. No external build system is required.
 
-Diagnostics: current, discover, status, verify, preflight, ufs, repair.
-Repair is diagnosis-only on real block devices. Explicit disk paths are
-supported for status/verify/repair; live switching uses discovered topology.
-Image commands also require -w to actually write. Example:
+```sh
+zig build -Doptimize=safe
+sudo install -m 0755 zig-out/bin/qsg /usr/local/bin/qsg
+```
 
-    qsg repair-image --sector-size 4096 disk.img -w
-    qsg switch-images b --sector-size 4096 --journal txn.qsg lun0.img lun4.img -w
-    qsg rollback-images txn.qsg lun0.img lun4.img -w
+For a standalone, statically linked AArch64 Linux executable:
 
-The optional --boot-state FILE models Boot LU as one byte '1' or '2'.
---stop-after N is a test-only interruption option and requires -w.
-Live switch and mark have passed basic zhiyu hardware tests; OEM policies
-may differ. Unknown/torn regions are refused during recovery. Cross-LU writes
-are not hardware-atomic. Never reboot after an incomplete transaction.
+```sh
+zig build -Dtarget=aarch64-linux-musl -Doptimize=safe
+```
+
+Use `x86_64-linux-musl` for an x86-64 static build. Static linking does not
+remove the kernel and device-access requirements.
+
+## Quick start
+
+Run live commands with the privileges required to access the UFS devices.
+
+```sh
+sudo qsg                        # Inspect current slot and A/B flags
+sudo qsg -s                     # Preview activating the other slot
+sudo qsg -s -w                  # Activate the other slot
+sudo qsg -s a -w                # Explicitly activate slot A
+sudo qsg -m                     # Preview marking the running slot successful
+sudo qsg -m -w                  # Mark the running slot successful
+```
+
+`set-active` changes the boot selection; it does not reboot the system.
+The default target is the opposite of the **running** slot, not the
+opposite of the currently selected next-boot slot. Repeating the command
+before reboot therefore does not toggle back.
+
+Example status output:
+
+```text
+Current slot: a
+Slot a: active=true successful=true unbootable=false retry=6 priority=3 attrs=0x0077000000000000
+Slot b: active=false successful=false unbootable=false retry=7 priority=2 attrs=0x003a000000000000
+Boot LU: 1
+```
+
+## Command reference
+
+| Command | Description |
+| --- | --- |
+| `qsg` | Show the running slot, both boot partitions' flags and Boot LU. |
+| `qsg -s\|set-active [a\|b]` | Preview activating a slot. Defaults to the other running slot. |
+| `qsg -m\|mark-successful [a\|b]` | Preview marking the running slot successful. An explicit slot must match the running slot. |
+| `qsg recover --journal FILE` | Validate a recovery journal against the current device state. |
+| `qsg current` | Print the running slot (`a` or `b`). |
+| `qsg discover` | Show the discovered UFS controller, BSG node and LU topology. |
+| `qsg status` | List GPT partition type GUIDs, attributes and A/B pairs. |
+| `qsg verify` | Check both GPT copies and A/B pair consistency. |
+| `qsg preflight` | Check live-device geometry, writability and GPT metadata ranges. |
+| `qsg ufs [BSG_DEVICE]` | Read the UFS Boot LU attribute. |
+| `qsg repair` | Diagnose GPT damage and report a repair candidate; never writes a live device. |
+| `qsg -h\|--help` | Display command help. |
+
+### Options
+
+- `-w`, `--write`: enable actual writes for a modifying command.
+  Without this flag, no GPT or UFS metadata is changed and no recovery
+  journal is created.
+- `--journal FILE`: specify a fresh journal path for a live slot change,
+  or the existing journal to inspect or restore with `recover`.
+- `--sector-size 512|4096`: logical sector size for image inspection and
+  image operations. Live block-device geometry is obtained from the kernel.
+
+The short and long command names may be mixed with either write flag.
+Combined short options such as `-sw` are not supported. The former
+`--apply`, `--experimental` and `--prepare` flags are not part of the interface.
+
+## Recovery journal
+
+Normal diagnostic output goes to stdout; errors go to stderr. The recovery
+journal is a separate binary write-ahead record, containing the original and
+proposed GPT metadata, device identities, original and target Boot LU values,
+and a SHA-256 integrity checksum.
+
+Before a live write, QSlotGuard creates a durable journal at:
+
+```text
+/var/lib/qsg/txn-XXXXXX/transaction.qsg
+```
+
+The path is printed to stdout. A custom path can be supplied:
+
+```sh
+sudo qsg set-active b --write --journal /path/to/switch.qsg
+```
+
+Use a persistent, writable filesystem and a path that does not already exist.
+The default directory is root-owned and private. Journals are retained after
+success as well as failure; there is no automatic journal cleanup.
+
+To inspect a recorded transaction or explicitly roll it back:
+
+```sh
+sudo qsg recover --journal /path/to/transaction.qsg
+sudo qsg recover --journal /path/to/transaction.qsg --write
+```
+
+Recovery checks device identity, recorded GPT layouts, checksums and current
+metadata before writing. It restores the recorded original state, rather
+than performing another slot switch. Unrecognized or partially torn regions
+are refused. A journal may no longer match after a subsequent boot or other
+metadata changes; do not blindly replay an old journal.
+
+If an actual write fails, do not reboot until the state has been inspected.
+Recovery requires an independently accessible Linux environment and the
+journal. A journal alone cannot guarantee that a device will remain bootable.
+
+## Transaction model
+
+QSlotGuard discovers the UFS controller and Boot LU topology through sysfs.
+Live operations require a single unambiguous UFS controller and validate the
+GPT metadata of its discovered LUs before starting a write.
+
+1. Acquire exclusive advisory locks for the participating LUs. Lock contention
+   retries at 100 ms intervals with a shared 10-second acquisition deadline.
+2. Validate GPT copies, device geometry, partition pairs and Boot LU selection.
+3. Calculate the new metadata and persist the recovery journal.
+4. Write GPT entries before their corresponding headers, normally updating the
+   backup copy before the primary copy. Synchronize and read back each changed
+   region.
+5. Verify all GPTs, then change and read back the UFS Boot LU attribute when
+   required.
+6. Release locks and retain the journal.
+
+Type GUIDs follow the active slot for ordinary A/B pairs; the topology-aware
+Boot LU pairs retain their firmware GUIDs. Marking a successful boot is
+restricted to the actual running, active boot partition and preserves its
+retry count, priority, and other flags. It does not write the Boot LU attribute.
+
+During critical writes and rollback, ordinary termination signals (SIGHUP,
+SIGINT, SIGQUIT, SIGPIPE and SIGTERM) are temporarily blocked and the original
+signal mask is restored afterward. A pending signal can terminate the process
+after a successful transaction, so inspect the state rather than treating a
+signal exit alone as proof of failure.
+
+These measures do not provide hardware atomicity across LUs. SIGKILL, SIGSTOP,
+power loss, kernel crashes and I/O failures remain possible. Automatic
+recovery and arbitrary torn-sector recovery are not implemented. Advisory
+locks only coordinate cooperating processes.
+
+## Development and testing
+
+```sh
+zig build test -Doptimize=safe
+zig build -Doptimize=safe
+python3 tests/gpt_repair.py zig-out/bin/qsg
+python3 tests/slot_transaction.py zig-out/bin/qsg
+```
+
+The integration suite uses disposable regular files, including an optional
+one-byte Boot LU simulator. Signal-injection tests use a C compiler (or
+`zig cc`) and a dynamically linked test executable with LD_PRELOAD.
+
+Image commands are separate from live-device operations:
+
+```sh
+qsg repair-image --sector-size 4096 disk.img --write
+qsg switch-images b --sector-size 4096 --journal txn.qsg lun0.img lun4.img --write
+qsg rollback-images txn.qsg lun0.img lun4.img --write
+qsg mark-image b --sector-size 4096 --journal mark.qsg --boot-state boot-lu lun0.img lun4.img --write
+```
+
+`--boot-state FILE` models the Boot LU as a single ASCII byte (`1` or `2`).
+`--stop-after N` injects a transaction interruption at a specified checkpoint
+for image tests and requires the write flag. All image operations preview by
+default and reject non-regular targets.
+
+Tests cover both GPT sector sizes, damaged-copy detection and recovery,
+A/B transitions, idempotence, journal validation, interrupted transactions,
+lock contention, termination signals and explicit write gating. GitHub
+Actions runs the native test suite and an AArch64 musl cross-build.
 
 ## References
 
-- https://android.googlesource.com/platform/hardware/qcom/bootctrl/
-- https://www.kernel.org/doc/html/latest/scsi/ufs.html
-- https://uefi.org/specifications
+- [Android Qualcomm boot control HAL](https://android.googlesource.com/platform/hardware/qcom/bootctrl/)
+- [Linux UFS documentation](https://www.kernel.org/doc/html/latest/scsi/ufs.html)
+- [UEFI specifications](https://uefi.org/specifications)
+- [linux-msm/qbootctl](https://github.com/linux-msm/qbootctl)
+- [SM8750 slot metadata observations](https://github.com/linux-msm/qbootctl/pull/11#issuecomment-7461903299)
 
-## Upstream review notes
-
-The following proposals are useful references for evaluating the read-only planner. They are not a verified Lenovo firmware policy:
-
-- [qbootctl #7](https://github.com/linux-msm/qbootctl/pull/7): inactive-GUID heuristic and per-disk grouping.
-- [qbootctl #10](https://github.com/linux-msm/qbootctl/pull/10): active-flag-based GUID assignment, including distinct dormant GUIDs.
-- [qbootctl #11](https://github.com/linux-msm/qbootctl/pull/11): SM8550 firmware pairs, Linux ABL slot suffix, cross-LUN handling and xbl_config availability.
-- [SM8750 differential observations](https://github.com/linux-msm/qbootctl/pull/11#issuecomment-7461903299): OnePlus Pad 3 stock ABL observations; not a Lenovo capture.
-- [qbootctl #12](https://github.com/linux-msm/qbootctl/pull/12): validate both GPT copies, safe geometry, pre-resolve paths, and avoid interrupted updates.
-
-Before enabling any live write, compare OEM before/after metadata on the specific platform. Keep boot selection, GUID identity, and attribute interpretation separate. A valid CRC is not sufficient to establish correct OEM policy.
-
-Run GPT recovery integration tests with `python3 tests/gpt_repair.py zig-out/bin/qsg`. Fixtures use disposable regular files and exercise both sector sizes, single-header and entry corruption, illegal backup layout, double corruption, valid-but-conflicting copies, unsupported formats, and non-regular target rejection. Successful recovery must reproduce the original image byte for byte.
-
-### Lock contention
-
-Live transactions acquire whole-LU advisory locks in discovery order, before any metadata write. Contended locks (EAGAIN/EWOULDBLOCK) and interrupted acquisitions (EINTR) retry at 100 ms intervals against one shared 10-second monotonic deadline. Other flock errors fail immediately with the device path and errno. A timeout releases acquired locks without starting the transaction. Live previews and check-only `recover` open the disks and BSG read-only and take shared disk locks. Write operations retain exclusive locks. Standalone preflight takes shared locks. These are cooperative locks, not mandatory kernel exclusivity.
-
-### Termination signals
-
-Once the recovery journal is durable and final preflight passes, the synchronous write path temporarily blocks SIGHUP, SIGINT, SIGQUIT, SIGPIPE and SIGTERM with pthread_sigmask. Rollback and regular-image repair also block them before metadata writes. The original mask is restored after verification and fd/lock cleanup, including on error. A pending signal with a terminating disposition can therefore end the process after a completed transaction (check state rather than assuming a signal exit means failure). Preflight remains interruptible. SIGKILL, SIGSTOP, I/O failures, kernel crashes and power loss are not prevented. The journal is retained; automatic recovery is not yet implemented.
+The OEM observations and upstream implementation discussions inform the slot
+policy and recovery design; they do not establish compatibility with every
+Qualcomm device.
