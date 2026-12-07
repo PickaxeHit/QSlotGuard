@@ -1,7 +1,48 @@
 # QSlotGuard
 
-`qsg` is a Qualcomm-specific A/B boot metadata inspector and maintenance utility, written in Zig. Initial development targets Linux on Qualcomm UFS devices. It does not depend on qbootctl or ABL services.
+Qualcomm-specific A/B boot metadata inspection and maintenance, written in Zig.
+CLI: `qsg`. Initial target: Qualcomm UFS devices on Linux.
 
-Development status: experimental; do not use on a production boot device until its OEM slot metadata policy has been verified. The first milestone is read-only GPT/UFS inspection and image-backed tests. Actual hardware writes are deliberately disabled until device-specific behavior is verified.
+## Build
 
-Build with Zig 0.14.1: `zig build -Doptimize=ReleaseSafe`; tests: `zig build test`.
+Requires Zig 0.17.1. No Meson/CMake.
+
+    zig build -Doptimize=safe
+    zig build test
+    zig-out/bin/qsg --help
+
+## Current milestone (read-only)
+
+    qsg current
+    qsg discover
+    sudo qsg status
+    sudo qsg verify
+    sudo qsg ufs
+    sudo qsg set-active b
+    sudo qsg mark-successful
+
+By default discover exactly one UFS BSG controller and its SCSI disks via sysfs, requiring one Boot LU A and one Boot LU B. Other SCSI controllers are excluded. Explicit disk paths remain available for diagnostics and images; they do not establish verified Boot LU topology. Image files may use `--sector-size 512` or `--sector-size 4096` before the paths. Block geometry is read from the kernel. `set-active` and `mark-successful` are **read-only plans**; they never write GPT or UFS attributes. The latter uses the actual running slot from cmdline/bootconfig (including Linux ABL's systemd.setenv SLOT_SUFFIX); never falls back to GPT Active. `-m` is an alias.
+
+GPT validation checks both headers, CRCs, entry arrays, geometry, and partition ranges. The read-only candidate planner uses the active bit, not the placeholder GUID, as the source of GUID identity. Equal GUIDs remain equal; distinct GUIDs are exchanged when the active slot changes. Non-boot pairs preserve all bits except Active. The boot pair candidate follows the OnePlus SM8750 ABL observations (new boot byte 0x3f, old priority lowered to 2 while preserving retries and success). Verified Boot LU pairs retain identical GUIDs and preserve non-active bits. Ambiguous active flags, inconsistent direction, and a GPT/Boot LU mismatch block or warn; pairs with neither active are skipped, except boot, which fails closed. No active-slot fallback or OEM write authority is inferred. Success-flag planning remains restricted to boot. This candidate is not validated against Lenovo ABL.
+
+The UFS command reads bBootLunEn via SG_IO v4, without invoking external utilities. No ABL runtime service or qbootctl dependency.
+
+No production writes or automatic boot services are provided in this milestone. Future write support needs OEM GPT/UFS before-after captures and fault-injection testing.
+
+## References
+
+- https://android.googlesource.com/platform/hardware/qcom/bootctrl/
+- https://www.kernel.org/doc/html/latest/scsi/ufs.html
+- https://uefi.org/specifications
+
+## Upstream review notes
+
+The following proposals are useful references for evaluating the read-only planner. They are not a verified Lenovo firmware policy:
+
+- [qbootctl #7](https://github.com/linux-msm/qbootctl/pull/7): inactive-GUID heuristic and per-disk grouping.
+- [qbootctl #10](https://github.com/linux-msm/qbootctl/pull/10): active-flag-based GUID assignment, including distinct dormant GUIDs.
+- [qbootctl #11](https://github.com/linux-msm/qbootctl/pull/11): SM8550 firmware pairs, Linux ABL slot suffix, cross-LUN handling and xbl_config availability.
+- [SM8750 differential observations](https://github.com/linux-msm/qbootctl/pull/11#issuecomment-7461903299): OnePlus Pad 3 stock ABL observations; not a Lenovo capture.
+- [qbootctl #12](https://github.com/linux-msm/qbootctl/pull/12): validate both GPT copies, safe geometry, pre-resolve paths, and avoid interrupted updates.
+
+Before enabling any live write, compare OEM before/after metadata on the specific platform. Keep boot selection, GUID identity, and attribute interpretation separate. A valid CRC is not sufficient to establish correct OEM policy.

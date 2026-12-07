@@ -1,0 +1,190 @@
+const std = @import("std");
+const block = @import("block.zig");
+const gpt = @import("gpt.zig");
+const slot = @import("slot.zig");
+const ufs = @import("ufs.zig");
+const discovery = @import("discovery.zig");
+const a = std.heap.c_allocator;
+
+const help =
+    \\qsg - Qualcomm slot metadata guard (read-only development build)
+    \\  qsg discover
+    \\  qsg current
+    \\  qsg status [--sector-size 512|4096] [DISK...]
+    \\  qsg verify [--sector-size 512|4096] [DISK...]
+    \\  qsg ufs [BSG_DEVICE]
+    \\  qsg set-active a|b [DISK...]       (plan only)
+    \\  qsg mark-successful [DISK...]      (plan only; alias -m)
+    \\No device writes are implemented.
+    \\
+;
+
+pub export fn main(argc: c_int, argv: [*]const [*:0]const u8) c_int {
+    run(argv[1..@as(usize, @intCast(argc))]) catch |err| {
+        block.output(2, "qsg: ");
+        block.output(2, @errorName(err));
+        block.output(2, "\n");
+        return 1;
+    };
+    return 0;
+}
+
+fn run(args: []const [*:0]const u8) !void {
+    if (args.len == 0) { block.output(1, help); return; }
+    const cmd = std.mem.span(args[0]);
+    if (eq(cmd, "--help") or eq(cmd, "-h")) { block.output(1, help); return; }
+    if (eq(cmd, "current")) {
+        if (args.len != 1) return error.InvalidArguments;
+        block.print("{s}\n", .{@tagName(try slot.current())});
+        return;
+    }
+    if (eq(cmd, "discover") or eq(cmd, "ufs")) {
+        if (eq(cmd, "ufs") and args.len == 2) {
+            block.print("bBootLunEn: {d}\n", .{try ufs.readBootLun(args[1])});
+            return;
+        }
+        if (args.len != 1) return error.InvalidArguments;
+        var dev = try discovery.discover(a);
+        defer dev.deinit(a);
+        if (eq(cmd, "ufs")) {
+            block.print("bBootLunEn: {d}\n", .{try ufs.readBootLun(dev.bsg.ptr)});
+        } else {
+            block.print("UFS host: {s}\nBSG: {s}\n", .{dev.host, dev.bsg});
+            for (dev.disks.items) |d| block.print("{s}: boot_lun_id={d}\n", .{d.path, d.boot_lun});
+        }
+        return;
+    }
+    const active = eq(cmd, "set-active");
+    const mark = eq(cmd, "mark-successful") or eq(cmd, "-m");
+    const status = eq(cmd, "status");
+    if (!active and !mark and !status and !eq(cmd, "verify")) return error.InvalidArguments;
+    var start: usize = 1;
+    var target: ?slot.Slot = null;
+    if (active) {
+        if (args.len < 2) return error.InvalidArguments;
+        const s = std.mem.span(args[1]);
+        target = if (eq(s, "a")) .a else if (eq(s, "b")) .b else return error.InvalidArguments;
+        start += 1;
+    } else if (mark) target = try slot.current();
+    var sector: u32 = 512;
+    if (start < args.len and eq(std.mem.span(args[start]), "--sector-size")) {
+        if (start + 1 >= args.len) return error.InvalidArguments;
+        sector = try std.fmt.parseInt(u32, std.mem.span(args[start+1]), 10);
+        start += 2;
+    }
+    var auto_dev: ?discovery.Device = null;
+    defer if (auto_dev) |*dev| dev.deinit(a);
+    if (start == args.len) auto_dev = try discovery.discover(a);
+    var all: std.ArrayList(gpt.Part) = .empty;
+    defer all.deinit(a);
+    const count = if (auto_dev) |dev| dev.disks.items.len else args.len - start;
+    for (0..count) |i| {
+        const disk = if (auto_dev) |dev| dev.disks.items[i].path.ptr else args[start + i];
+        const boot_lun: ?u8 = if (auto_dev) |dev| dev.disks.items[i].boot_lun else null;
+        const parts = gpt.load(a, disk, sector) catch |err| {
+            block.print("{s}: {s}\n", .{std.mem.span(disk), @errorName(err)});
+            return err;
+        };
+        defer a.free(parts);
+        for (parts) |part| {
+            var p = part;
+            p.boot_lun = boot_lun;
+            for (all.items) |q| {
+                if (p.len != 0 and eq(p.label(), q.label())) return error.DuplicateLabel;
+                if (eq(&p.unique, &q.unique)) return error.DuplicateUniqueGuid;
+            }
+            try all.append(a, p);
+        }
+        block.print("{s}: GPT primary/backup CRC and entries OK ({d} partitions)\n", .{std.mem.span(disk), parts.len});
+    }
+    var warnings: usize = 0;
+    var boot_pair: ?slot.Pair = null;
+    for (all.items) |p| {
+        if (!eq(p.label(), "boot_a")) continue;
+        for (all.items) |q| {
+            if (eq(q.label(), "boot_b")) boot_pair = .{ .a = p, .b = q };
+        }
+    }
+    if (active or mark) {
+        const bp = boot_pair orelse return error.MissingBootPair;
+        if (bp.a.active() == bp.b.active()) return error.AmbiguousBootActive;
+        if (auto_dev) |dev| {
+            const lun = try ufs.readBootLun(dev.bsg.ptr);
+            const expected: u32 = if (bp.a.active()) 1 else 2;
+            if (lun != expected) return error.BootLunActiveMismatch;
+            block.print("Boot LU: {d}; GPT active: {s}\n", .{lun, if (bp.a.active()) "a" else "b"});
+        }
+    }
+    for (all.items) |p| {
+        const name = p.label();
+        if (status) {
+            block.print("{s: <24} ", .{name});
+            gpt.printGuid(p.guid);
+            block.print(" attr=0x{x:0>16}\n", .{p.attrs});
+        }
+        if (!std.mem.endsWith(u8, name, "_a") and !std.mem.endsWith(u8, name, "_b")) continue;
+        const is_a = name[name.len-1] == 'a';
+        var other: ?gpt.Part = null;
+        for (all.items) |q| {
+            const qname = q.label();
+            if (qname.len == name.len and eq(name[0..name.len-1], qname[0..qname.len-1]) and
+                qname[qname.len-1] == (if (is_a) @as(u8,'b') else @as(u8,'a'))) {
+                other = q;
+                break;
+            }
+        }
+        if (other == null) {
+            block.print("unpaired: {s}\n", .{name});
+            warnings += 1;
+            continue;
+        }
+        if (!is_a) continue;
+        const pair: slot.Pair = .{ .a = p, .b = other.? };
+        const m = slot.mode(pair);
+        const base = name[0..name.len-2];
+        block.print("pair {s}: {s}; active a={} b={}\n", .{base, @tagName(m), p.active(), pair.b.active()});
+        if (m == .invalid) { warnings += 1; continue; }
+        if (p.active() and pair.b.active()) {
+            block.output(1, "  WARNING: both active\n");
+            warnings += 1;
+            continue;
+        }
+        if (active) {
+            const bp = boot_pair.?;
+            if (p.active() != pair.b.active() and p.active() != bp.a.active()) {
+                block.output(1, "  WARNING: active direction differs from boot; skipped\n");
+                warnings += 1;
+                continue;
+            }
+            const plan = slot.planActive(pair, target.?, eq(base, "boot")) catch |err| {
+                block.print("  WARNING: {s}\n", .{@errorName(err)});
+                warnings += 1;
+                continue;
+            };
+            if (plan.skipped) {
+                block.output(1, "  skipped: no active bit on either slot\n");
+                continue;
+            }
+            if (!eq(&plan.guids[0], &p.guid)) block.output(1, "  candidate: exchange type GUIDs\n");
+            if (plan.attrs[0] != p.attrs or plan.attrs[1] != pair.b.attrs)
+                block.print("  candidate: attrs A 0x{x:0>16} -> 0x{x:0>16}; B 0x{x:0>16} -> 0x{x:0>16}\n", .{p.attrs, plan.attrs[0], pair.b.attrs, plan.attrs[1]});
+        } else if (mark) {
+            // Only the boot pair is a candidate here; other per-partition flags
+            // need OEM differential evidence. Never infer flags from a name alone.
+            if (!eq(base, "boot") or p.boot_lun == null or pair.b.boot_lun == null) continue;
+            const selected = if (target.? == .a) p else pair.b;
+            if (!selected.active()) { warnings += 1; continue; }
+            const next = slot.markSuccessful(selected.attrs) catch {
+                block.print("  WARNING: unbootable {s}; refuse marking\n", .{selected.label()});
+                warnings += 1;
+                continue;
+            };
+            if (next != selected.attrs) block.print("  candidate: {s} attrs 0x{x} -> 0x{x} (policy unverified)\n", .{selected.label(), selected.attrs, next});
+        }
+    }
+    if (active) block.print("Candidate Boot LU: {d}\n", .{@as(u32, if (target.? == .a) 1 else 2)});
+    if (active or mark) block.output(1, "PLAN ONLY: SM8750 candidate policy, not Lenovo-verified; no GPT or UFS writes performed.\n");
+    if (warnings != 0) return error.PolicyWarnings;
+}
+
+fn eq(x: []const u8, y: []const u8) bool { return std.mem.eql(u8, x, y); }
