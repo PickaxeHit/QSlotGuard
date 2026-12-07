@@ -71,3 +71,7 @@ Experimental live marking: `qsg -m --apply --journal FILE --experimental` requir
 ### Lock contention
 
 Live transactions acquire whole-LU advisory locks in discovery order, before any metadata write. Contended locks (EAGAIN/EWOULDBLOCK) and interrupted acquisitions (EINTR) retry at 100 ms intervals against one shared 10-second monotonic deadline. Other flock errors fail immediately with the device path and errno. A timeout releases acquired locks without starting the transaction. Live `--prepare` and check-only `recover` open the disks and BSG read-only and take shared disk locks; the journal itself may be written by prepare. Write operations retain exclusive locks. Standalone preflight takes shared locks. These are cooperative locks, not mandatory kernel exclusivity.
+
+### Termination signals
+
+Once the recovery journal is durable and final preflight passes, the synchronous write path temporarily blocks SIGHUP, SIGINT, SIGQUIT, SIGPIPE and SIGTERM with pthread_sigmask. Rollback and regular-image repair also block them before metadata writes. The original mask is restored after verification and fd/lock cleanup, including on error. A pending signal with a terminating disposition can therefore end the process after a completed transaction (check state rather than assuming a signal exit means failure). Preflight remains interruptible. SIGKILL, SIGSTOP, I/O failures, kernel crashes and power loss are not prevented. The journal is retained; automatic recovery is not yet implemented.

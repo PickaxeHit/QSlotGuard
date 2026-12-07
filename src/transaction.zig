@@ -4,6 +4,7 @@ const block = @import("block.zig");
 const slot = @import("slot.zig");
 const ufs = @import("ufs.zig");
 const discovery = @import("discovery.zig");
+const signals = @import("signals.zig");
 const a = std.heap.c_allocator;
 const magic = "QSGIMG01";
 const boot_magic = "QSGTXN02";
@@ -193,6 +194,9 @@ pub fn markWithBoot(current: slot.Slot, sec: u32, journal: [*:0]const u8, paths:
 }
 
 fn applyOperation(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []const [*:0]const u8, stop: ?usize, backend: Boot, topology: ?[]const discovery.Disk, prepare_only: bool, mark: bool) !void {
+    // Register first so restoration runs after every fd/lock cleanup.
+    var guard: ?signals.Guard = null;
+    defer if (guard) |g| g.restore();
     var boot = backend;
     if (boot.kind == .live and (topology == null or topology.?.len != paths.len or stop != null)) return error.InvalidArguments;
     if (paths.len == 0 or paths.len > 32) return error.InvalidArguments;
@@ -310,6 +314,8 @@ fn applyOperation(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []
     for (regions.items) |r| try checkRegion(disks.items[r.disk].fd, r.off, r.old);
     if (boot.kind != .image and try boot.read() != boot.initial) return error.BootLunChanged;
     if (stop == 0) return error.InjectedStop;
+    guard = try signals.Guard.enter();
+    errdefer block.output(2, "qsg: transaction incomplete; recovery journal retained; check before reboot\n");
     for (regions.items, 0..) |r, i| {
         const d = disks.items[r.disk];
         if (!eq(r.old, r.new)) {
@@ -362,6 +368,8 @@ pub fn rollback(journal: [*:0]const u8, paths: []const [*:0]const u8) !void {
 }
 
 pub fn rollbackWithBoot(journal: [*:0]const u8, paths: []const [*:0]const u8, backend: Boot, check_only: bool) !void {
+    var guard: ?signals.Guard = null;
+    defer if (guard) |g| g.restore();
     var boot = backend;
     const jf = block.open(journal, 0 | block.o_nofollow);
     if (jf < 0) return error.OpenFailed;
@@ -448,6 +456,8 @@ pub fn rollbackWithBoot(journal: [*:0]const u8, paths: []const [*:0]const u8, ba
             block.output(1, "Journal and current metadata recognized; no writes performed.\n");
             return;
         }
+        guard = try signals.Guard.enter();
+        errdefer block.output(2, "qsg: rollback incomplete; recovery journal retained; check before reboot\n");
         for (0..count) |disk| {
             const geo: block.Geometry = .{ .sector = sec, .size = sizes.items[disk] };
             const rs = regions.items[disk*4..][0..4];
@@ -472,6 +482,9 @@ pub fn rollbackWithBoot(journal: [*:0]const u8, paths: []const [*:0]const u8, ba
         block.output(1, "GPT and Boot LU rollback complete.\n");
         return;
     }
+    if (check_only) return error.InvalidArguments;
+    guard = try signals.Guard.enter();
+    errdefer block.output(2, "qsg: rollback incomplete; recovery journal retained; check before reboot\n");
     // Restore primary copy first (entries then header), then backup copy.
     // Journal creation orders each disk's backup before primary.
     for (0..count) |disk| {

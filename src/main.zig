@@ -5,6 +5,7 @@ const slot = @import("slot.zig");
 const ufs = @import("ufs.zig");
 const discovery = @import("discovery.zig");
 const transaction = @import("transaction.zig");
+const signals = @import("signals.zig");
 const a = std.heap.c_allocator;
 
 const help =
@@ -370,6 +371,8 @@ fn reportRecovery(r: gpt.Recovery) void {
 }
 
 fn repairImage(path: [*:0]const u8, sector: u32) !void {
+    var guard: ?signals.Guard = null;
+    defer if (guard) |g| g.restore();
     // Explicit opt-in for a regular image only. Never write to a block device.
     const fd = block.open(path, 2);
     if (fd < 0) return error.OpenFailed;
@@ -385,6 +388,7 @@ fn repairImage(path: [*:0]const u8, sector: u32) !void {
     };
     reportRecovery(r);
     // The valid copy is never changed. Persist entries before publishing header.
+    guard = try signals.Guard.enter();
     try block.writeImageAt(fd, r.entries, r.table_lba * geometry.sector);
     try block.syncImage(fd);
     try block.writeImageAt(fd, r.header[0..geometry.sector], r.header_lba * geometry.sector);
