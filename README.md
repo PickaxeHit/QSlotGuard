@@ -17,7 +17,7 @@ Requires Zig 0.17.1.
     sudo qsg -s b -w            # activate B
     sudo qsg --write set-active # activate opposite of running slot
     sudo qsg -m                 # preview marking running slot successful
-    sudo qsg mark -w            # mark running slot successful
+    sudo qsg mark-successful -w            # mark running slot successful
     sudo qsg recover --journal FILE
     sudo qsg recover --journal FILE -w
 

@@ -12,7 +12,7 @@ const help =
     \\qsg - Qualcomm slot metadata guard
     \\  qsg                         Show running slot and A/B flags
     \\  qsg -s|set-active [a|b] [-w] [--journal FILE]
-    \\  qsg -m|mark [a|b] [-w] [--journal FILE]
+    \\  qsg -m|mark-successful [a|b] [-w] [--journal FILE]
     \\  qsg recover --journal FILE [-w]
     \\  qsg current | discover | status | verify | preflight | ufs
     \\  qsg repair [--sector-size 512|4096] [DISK...] (diagnose only)
@@ -65,7 +65,7 @@ fn dispatch(args: []const [*:0]const u8, writable: bool) !void {
     }
     const cmd = std.mem.span(args[0]);
     const set_active = eq(cmd, "-s") or eq(cmd, "set-active");
-    const mark_live = eq(cmd, "-m") or eq(cmd, "mark") or eq(cmd, "mark-successful");
+    const mark_live = eq(cmd, "-m") or eq(cmd, "mark-successful");
     if (writable and !set_active and !mark_live and !eq(cmd, "recover") and !eq(cmd, "repair-image") and !eq(cmd, "switch-images") and !eq(cmd, "mark-image") and !eq(cmd, "rollback-images")) return error.InvalidArguments;
     if (set_active or mark_live) {
         var target: ?slot.Slot = null;

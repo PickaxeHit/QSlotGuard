@@ -399,3 +399,9 @@ with tempfile.TemporaryDirectory(prefix="qsg-cli-") as td:
     raw("-w","current",rc=1,match="InvalidArguments")
     raw("set-active","b","--apply","--journal",root/"old.qsg","--experimental",rc=1,match="InvalidArguments")
     print("PASS CLI preview default, explicit write gate, and legacy write flag rejection")
+
+# The long spelling is explicit; reject the ambiguous old alias before discovery.
+assert "mark-successful" in run("--help")
+run("mark",rc=1,match="InvalidArguments")
+run("mark","-w",rc=1,match="InvalidArguments")
+print("PASS explicit mark-successful CLI spelling")
