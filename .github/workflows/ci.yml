@@ -13,4 +13,5 @@ jobs:
       - run: zig build -Doptimize=safe
       - run: ./zig-out/bin/qsg --help
       - run: python3 tests/gpt_repair.py zig-out/bin/qsg
+      - run: python3 tests/slot_transaction.py zig-out/bin/qsg
       - run: zig build -Dtarget=aarch64-linux-musl -Doptimize=safe

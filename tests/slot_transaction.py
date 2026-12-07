@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Multi-LU transaction integration tests. All targets are temporary files."""
+import binascii
+import pathlib
+import struct
+import subprocess
+import sys
+import tempfile
+import uuid
+
+BIN = str(pathlib.Path(sys.argv[1]).resolve())
+SECTORS = 128
+COUNT = 128
+STRIDE = 128
+ACTIVE = 1 << 50
+
+def crc(data):
+    return binascii.crc32(data) & 0xffffffff
+
+def guid(n):
+    return uuid.UUID(int=n).bytes_le
+
+def make_image(sec, disk, entries):
+    span = (COUNT * STRIDE + sec - 1) // sec
+    first, last = 2 + span, SECTORS - 2 - span
+    table = bytearray(COUNT * STRIDE)
+    for i, (name, typ, attrs) in enumerate(entries):
+        off = i * STRIDE
+        table[off:off+16] = guid(typ)
+        table[off+16:off+32] = guid(1000 + disk*100 + i)
+        struct.pack_into("<QQQ", table, off+32, first+i*2, first+i*2+1, attrs)
+        label = name.encode("utf-16le")
+        table[off+56:off+56+len(label)] = label
+    def header(lba, other, entry_lba):
+        h = bytearray(sec)
+        struct.pack_into("<8sIIIIQQQQ16sQIII", h, 0, b"EFI PART", 0x10000, 92, 0, 0,
+                         lba, other, first, last, guid(100+disk),
+                         entry_lba, COUNT, STRIDE, crc(table))
+        struct.pack_into("<I", h, 16, crc(h[:92]))
+        return h
+    image = bytearray(sec*SECTORS)
+    image[510:512] = b"\x55\xaa"
+    image[first*sec:(last+1)*sec] = b"\x5a"*((last-first+1)*sec)
+    end = SECTORS-1-span
+    image[sec:2*sec] = header(1, SECTORS-1, 2)
+    image[2*sec:2*sec+len(table)] = table
+    image[end*sec:end*sec+len(table)] = table
+    image[-sec:] = header(SECTORS-1, 1, end)
+    return bytes(image)
+
+def read_parts(data, sec):
+    result = {}
+    for i in range(COUNT):
+        e = data[2*sec+i*STRIDE:2*sec+(i+1)*STRIDE]
+        if e[:16] == bytes(16):
+            continue
+        name = e[56:128].decode("utf-16le").rstrip("\x00")
+        result[name] = (e[:16], struct.unpack_from("<Q", e, 48)[0], e[16:48], e[56:])
+    return result
+
+def run(*args, rc=0, match=None):
+    p = subprocess.run([BIN, *map(str,args)], capture_output=True, text=True)
+    out = p.stdout + p.stderr
+    assert p.returncode == rc and (match is None or match in out), (args,p.returncode,out)
+    return out
+
+def fixtures(root, sec):
+    paths = [root/"lun0.img",root/"lun4.img"]
+    orig = [
+        make_image(sec,0,[("boot_a",1,0x1077000000000001),("boot_b",2,0x1072000000000002),
+                          ("firmware_a",3,0x10c4000000000000),("shared_a",6,0x1004000000000000)]),
+        make_image(sec,1,[("firmware_b",4,0x10c0000000000000),("shared_b",6,0x1000000000000000),
+                          ("data",5,0),("unused_a",7,0),("unused_b",8,0)])
+    ]
+    for path,data in zip(paths,orig):
+        path.write_bytes(data)
+    return paths,orig
+
+def switch(paths, sec, journal, target, stop=None, rc=0, match=None):
+    args = ["switch-images",target,"--sector-size",sec,"--journal",journal]
+    if stop is not None:
+        args += ["--stop-after",stop]
+    return run(*args,*paths,rc=rc,match=match)
+
+def assert_metadata_only(orig, after, sec):
+    for old,new in zip(orig,after):
+        first,last = struct.unpack_from("<QQ",old,sec+40)
+        assert old[:sec] == new[:sec]
+        assert old[first*sec:(last+1)*sec] == new[first*sec:(last+1)*sec]
+        p,q = read_parts(old,sec),read_parts(new,sec)
+        assert p.keys() == q.keys()
+        for name in p:
+            assert p[name][2:] == q[name][2:]
+
+def merged(data,sec):
+    return {k:v for d in data for k,v in read_parts(d,sec).items()}
+
+for sec in (512,4096):
+    with tempfile.TemporaryDirectory(prefix="qsg-txn-") as td:
+        root = pathlib.Path(td)
+        paths,orig = fixtures(root,sec)
+        journal = root/"switch.qsg"
+        switch(paths,sec,journal,"b",match="Image transaction complete")
+        b = [p.read_bytes() for p in paths]
+        assert_metadata_only(orig,b,sec)
+        bp = merged(b,sec)
+        assert bp["boot_a"][:2] == (guid(2),0x1072000000000001)
+        assert bp["boot_b"][:2] == (guid(1),0x103f000000000002)
+        assert bp["firmware_a"][:2] == (guid(4),0x10c0000000000000)
+        assert bp["firmware_b"][:2] == (guid(3),0x10c4000000000000)
+        assert bp["shared_a"][:2] == (guid(6),0x1000000000000000)
+        assert bp["shared_b"][:2] == (guid(6),0x1004000000000000)
+        assert bp["unused_a"][:2] == (guid(7),0)
+        assert bp["unused_b"][:2] == (guid(8),0)
+        run("verify","--sector-size",sec,*paths,match="CRC and entries OK")
+        switch(paths,sec,root/"noop.qsg","b",match="No image changes needed")
+        assert not (root/"noop.qsg").exists()
+        assert [p.read_bytes() for p in paths] == b
+        switch(paths,sec,root/"back.qsg","a",match="Image transaction complete")
+        a = [p.read_bytes() for p in paths]
+        assert_metadata_only(orig,a,sec)
+        ap = merged(a,sec)
+        assert ap["boot_a"][:2] == (guid(1),0x103f000000000001)
+        assert ap["boot_b"][:2] == (guid(2),0x103a000000000002)
+        for name in ("firmware_a","firmware_b","shared_a","shared_b"):
+            assert ap[name] == merged(orig,sec)[name]
+        run("rollback-images",root/"back.qsg",*paths,match="Image rollback complete")
+        assert [p.read_bytes() for p in paths] == b
+        run("rollback-images",journal,*paths,match="Image rollback complete")
+        assert [p.read_bytes() for p in paths] == orig
+        print(f"PASS {sec} A-B-A, idempotence and rollback")
+        for stop in range(9):
+            journal = root/f"stop-{stop}.qsg"
+            switch(paths,sec,journal,"b",stop=stop,rc=1,match="InjectedStop")
+            assert journal.exists()
+            run("rollback-images",journal,*paths,match="Image rollback complete")
+            assert [p.read_bytes() for p in paths] == orig
+            print(f"PASS {sec} interrupted checkpoint {stop}")
+        journal = root/"corrupt.qsg"
+        switch(paths,sec,journal,"b",stop=1,rc=1,match="InjectedStop")
+        state = [p.read_bytes() for p in paths]
+        raw = journal.read_bytes()
+        journal.write_bytes(raw[:-1]+bytes([raw[-1]^1]))
+        run("rollback-images",journal,*paths,rc=1,match="BadJournalDigest")
+        assert [p.read_bytes() for p in paths] == state
+        journal.write_bytes(raw)
+        run("rollback-images",journal,*paths[::-1],rc=1,match="ImageIdentityMismatch")
+        assert [p.read_bytes() for p in paths] == state
+        run("rollback-images",journal,*paths,match="Image rollback complete")
+        print(f"PASS {sec} damaged journal and wrong identity")
+        # Refuse pre-existing journal without changing any image.
+        switch(paths,sec,journal,"b",rc=1,match="JournalCreateFailed")
+        assert [p.read_bytes() for p in paths] == orig
+        # Unrecognized bytes are refused, including partial metadata writes.
+        journal = root/"unknown.qsg"
+        switch(paths,sec,journal,"b",stop=1,rc=1,match="InjectedStop")
+        data = bytearray(paths[0].read_bytes())
+        data[2*sec+48] ^= 0x80
+        paths[0].write_bytes(data)
+        state = [p.read_bytes() for p in paths]
+        run("rollback-images",journal,*paths,rc=1,match="UnrecognizedImageState")
+        assert [p.read_bytes() for p in paths] == state
+        print(f"PASS {sec} existing journal and unknown metadata refused")
+        # A corrupt later LU is detected before any earlier LU is changed.
+        paths,orig = fixtures(root,sec)
+        data = bytearray(orig[1]); data[sec+16] ^= 1; paths[1].write_bytes(data)
+        switch(paths,sec,root/"preflight.qsg","b",rc=1,match="GptNeedsAttention")
+        assert paths[0].read_bytes() == orig[0] and paths[1].read_bytes() == data
+        assert not (root/"preflight.qsg").exists()
+        run("switch-images","b","--sector-size",sec,"--journal",root/"device.qsg","/dev/null",rc=1,match="NotRegularImage")
+        print(f"PASS {sec} all-LU preflight and non-regular target rejected")
+print("All multi-image transaction tests passed")
