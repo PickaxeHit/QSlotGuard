@@ -70,7 +70,7 @@ extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 extern "c" fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: i64) isize;
 extern "c" fn fsync(fd: c_int) c_int;
 
-pub fn lockRegularImage(fd: c_int) !void {
+fn statImage(fd: c_int) ![256]u8 {
     // statx: stx_mask at 0, stx_mode at 28; AT_EMPTY_PATH, STATX_TYPE.
     var st: [256]u8 align(8) = @splat(0);
     // Use the Linux statx syscall directly; musl need not expose a statx wrapper.
@@ -80,12 +80,39 @@ pub fn lockRegularImage(fd: c_int) !void {
         else => @compileError("unsupported statx ABI"),
     };
     const empty: [*:0]const u8 = "";
-    if (syscall(nr, @as(c_long, fd), empty, @as(c_long, 0x1000), @as(c_long, 1), &st) != 0)
+    if (syscall(nr, @as(c_long, fd), empty, @as(c_long, 0x1000), @as(c_long, 0x101), &st) != 0)
         return error.StatFailed;
     if (std.mem.readInt(u32, st[0..4], .little) & 1 == 0 or
         std.mem.readInt(u16, st[28..30], .little) & 0xf000 != 0x8000)
         return error.NotRegularImage;
+    return st;
+}
+
+pub fn imageIdentity(fd: c_int) ![16]u8 {
+    const st = try statImage(fd);
+    // inode + device major/minor from statx. Require inode availability.
+    if (std.mem.readInt(u32, st[0..4], .little) & 0x100 == 0) return error.StatFailed;
+    var id: [16]u8 = undefined;
+    @memcpy(id[0..8], st[32..40]);
+    @memcpy(id[8..16], st[136..144]);
+    return id;
+}
+
+pub fn lockRegularImage(fd: c_int) !void {
+    _ = try statImage(fd);
     if (flock(fd, 2 | 4) != 0) return error.ImageLocked;
+}
+
+pub fn syncParent(path: [*:0]const u8) !void {
+    const p = std.mem.span(path);
+    const index = std.mem.lastIndexOfScalar(u8, p, '/');
+    const dir = if (index) |i| (if (i == 0) "/" else p[0..i]) else ".";
+    const z = try std.heap.c_allocator.dupeSentinel(u8, dir, 0);
+    defer std.heap.c_allocator.free(z);
+    const fd = open(z.ptr, 0 | 0x10000);
+    if (fd < 0) return error.OpenParentFailed;
+    defer _ = close(fd);
+    try syncImage(fd);
 }
 
 pub fn writeImageAt(fd: c_int, bytes: []const u8, offset: u64) !void {

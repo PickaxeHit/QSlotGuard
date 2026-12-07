@@ -4,6 +4,7 @@ const gpt = @import("gpt.zig");
 const slot = @import("slot.zig");
 const ufs = @import("ufs.zig");
 const discovery = @import("discovery.zig");
+const transaction = @import("transaction.zig");
 const a = std.heap.c_allocator;
 
 const help =
@@ -17,6 +18,8 @@ const help =
     \\  qsg ufs [BSG_DEVICE]
     \\  qsg set-active a|b [DISK...]       (plan only)
     \\  qsg mark-successful [DISK...]      (plan only; alias -m)
+    \\  qsg switch-images a|b --sector-size N --journal FILE [--stop-after N] IMAGE...
+    \\  qsg rollback-images JOURNAL IMAGE...
     \\No block-device or UFS writes are implemented.
     \\
 ;
@@ -55,6 +58,25 @@ fn run(args: []const [*:0]const u8) !void {
             for (dev.disks.items) |d| block.print("{s}: boot_lun_id={d}\n", .{d.path, d.boot_lun});
         }
         return;
+    }
+    if (eq(cmd, "rollback-images")) {
+        if (args.len < 3) return error.InvalidArguments;
+        return transaction.rollback(args[1], args[2..]);
+    }
+    if (eq(cmd, "switch-images")) {
+        if (args.len < 7) return error.InvalidArguments;
+        const name = std.mem.span(args[1]);
+        const target: slot.Slot = if (eq(name,"a")) .a else if (eq(name,"b")) .b else return error.InvalidArguments;
+        if (!eq(std.mem.span(args[2]), "--sector-size") or !eq(std.mem.span(args[4]), "--journal")) return error.InvalidArguments;
+        const sec = try std.fmt.parseInt(u32, std.mem.span(args[3]), 10);
+        var first: usize = 6;
+        var stop: ?usize = null;
+        if (eq(std.mem.span(args[first]), "--stop-after")) {
+            if (args.len < 9) return error.InvalidArguments;
+            stop = try std.fmt.parseInt(usize, std.mem.span(args[7]), 10);
+            first = 8;
+        }
+        return transaction.apply(target, sec, args[5], args[first..], stop);
     }
     const repair = eq(cmd, "repair");
     const repair_image = eq(cmd, "repair-image");
