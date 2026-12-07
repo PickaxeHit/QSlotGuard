@@ -120,6 +120,11 @@ pub fn discover(a: Allocator) !Device {
     }
     if (d.disks.items.len == 0) return error.NoUfsDisks;
     if (boot_a != 1 or boot_b != 1) return error.AmbiguousBootLuns;
+    std.mem.sort(Disk, d.disks.items, {}, struct {
+        fn less(_: void, lhs: Disk, rhs: Disk) bool {
+            return std.mem.lessThan(u8, lhs.path, rhs.path);
+        }
+    }.less);
     return d;
 }
 
