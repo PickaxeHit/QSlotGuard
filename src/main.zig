@@ -259,5 +259,9 @@ fn repairImage(path: [*:0]const u8, sector: u32) !void {
     const after = try gpt.inspectFd(a, fd, geometry);
     defer after.deinit(a);
     if (after.health() != .healthy) return error.RepairReadbackFailed;
+    const source_before = if (before.health() == .primary_bad) before.backup.copy.? else before.primary.copy.?;
+    const source_after = if (before.health() == .primary_bad) after.backup.copy.? else after.primary.copy.?;
+    if (!eq(&source_before.raw, &source_after.raw) or !eq(source_before.entries, source_after.entries))
+        return error.SourceCopyChanged;
     block.output(1, "Image repaired; both GPT copies verified.\n");
 }

@@ -49,3 +49,5 @@ The following proposals are useful references for evaluating the read-only plann
 - [qbootctl #12](https://github.com/linux-msm/qbootctl/pull/12): validate both GPT copies, safe geometry, pre-resolve paths, and avoid interrupted updates.
 
 Before enabling any live write, compare OEM before/after metadata on the specific platform. Keep boot selection, GUID identity, and attribute interpretation separate. A valid CRC is not sufficient to establish correct OEM policy.
+
+Run GPT recovery integration tests with `python3 tests/gpt_repair.py zig-out/bin/qsg`. Fixtures use disposable regular files and exercise both sector sizes, single-header and entry corruption, illegal backup layout, double corruption, valid-but-conflicting copies, unsupported formats, and non-regular target rejection. Successful recovery must reproduce the original image byte for byte.

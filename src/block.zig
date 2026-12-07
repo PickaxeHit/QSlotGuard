@@ -65,7 +65,7 @@ pub fn geometry(fd: c_int, image_sector: u32) !Geometry {
     return .{ .sector = image_sector, .size = @intCast(end) };
 }
 
-extern "c" fn statx(fd: c_int, path: [*:0]const u8, flags: c_int, mask: c_uint, buf: *[256]u8) c_int;
+extern "c" fn syscall(number: c_long, ...) c_long;
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 extern "c" fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: i64) isize;
 extern "c" fn fsync(fd: c_int) c_int;
@@ -73,7 +73,15 @@ extern "c" fn fsync(fd: c_int) c_int;
 pub fn lockRegularImage(fd: c_int) !void {
     // statx: stx_mask at 0, stx_mode at 28; AT_EMPTY_PATH, STATX_TYPE.
     var st: [256]u8 align(8) = @splat(0);
-    if (statx(fd, "", 0x1000, 1, &st) != 0) return error.StatFailed;
+    // Use the Linux statx syscall directly; musl need not expose a statx wrapper.
+    const nr: c_long = switch (@import("builtin").target.cpu.arch) {
+        .x86_64 => 332,
+        .aarch64 => 291,
+        else => @compileError("unsupported statx ABI"),
+    };
+    const empty: [*:0]const u8 = "";
+    if (syscall(nr, @as(c_long, fd), empty, @as(c_long, 0x1000), @as(c_long, 1), &st) != 0)
+        return error.StatFailed;
     if (std.mem.readInt(u32, st[0..4], .little) & 1 == 0 or
         std.mem.readInt(u16, st[28..30], .little) & 0xf000 != 0x8000)
         return error.NotRegularImage;
