@@ -73,10 +73,12 @@ fn run(args: []const [*:0]const u8) !void {
         defer dev.deinit(a);
         const lun = try ufs.readBootLun(dev.bsg.ptr);
         if (lun != 1 and lun != 2) return error.InvalidBootLun;
+        const deadline = try block.lockDeadline();
         for (dev.disks.items) |d| {
             const fd = block.open(d.path.ptr, 0 | block.o_nofollow);
             if (fd < 0) return error.OpenFailed;
             defer _ = block.close(fd);
+            _ = try block.lockBlockDeviceMode(fd, d.path, false, deadline);
             const geo = try block.checkBlockWritable(fd);
             const id = try block.blockIdentity(fd);
             const info = try gpt.inspectFd(a, fd, geo);
@@ -103,7 +105,7 @@ fn run(args: []const [*:0]const u8) !void {
         const paths = try a.alloc([*:0]const u8, dev.disks.items.len);
         defer a.free(paths);
         for (dev.disks.items, 0..) |d,i| paths[i] = d.path.ptr;
-        const boot = try transaction.Boot.openLive(dev.bsg.ptr);
+        const boot = try transaction.Boot.openLive(dev.bsg.ptr, apply);
         defer boot.close();
         return transaction.rollbackWithBoot(args[2], paths, boot, !apply);
     }
@@ -122,7 +124,7 @@ fn run(args: []const [*:0]const u8) !void {
         if (fd < 0) return error.OpenFailed;
         defer _ = block.close(fd);
         const geo = try block.blockGeometry(fd);
-        const boot = try transaction.Boot.openLive(dev.bsg.ptr);
+        const boot = try transaction.Boot.openLive(dev.bsg.ptr, !prepare);
         defer boot.close();
         return transaction.markWithBoot(current, geo.sector, args[3], paths, boot, dev.disks.items, prepare);
     }
@@ -151,7 +153,7 @@ fn run(args: []const [*:0]const u8) !void {
         if (fd < 0) return error.OpenFailed;
         defer _ = block.close(fd);
         const geo = try block.blockGeometry(fd);
-        const boot = try transaction.Boot.openLive(dev.bsg.ptr);
+        const boot = try transaction.Boot.openLive(dev.bsg.ptr, !prepare);
         defer boot.close();
         return transaction.applyWithBoot(target, geo.sector, args[4], paths, null, boot, dev.disks.items, prepare);
     }

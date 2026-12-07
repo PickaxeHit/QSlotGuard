@@ -29,8 +29,8 @@ pub const Boot = struct {
         return .{ .kind = .simulated, .fd = fd, .id = try block.imageIdentity(fd) };
     }
 
-    pub fn openLive(path: [*:0]const u8) !Boot {
-        const fd = block.open(path, 2 | block.o_nofollow);
+    pub fn openLive(path: [*:0]const u8, writable: bool) !Boot {
+        const fd = block.open(path, (if (writable) @as(c_int, 2) else 0) | block.o_nofollow);
         if (fd < 0) return error.OpenFailed;
         errdefer _ = block.close(fd);
         return .{ .kind = .live, .fd = fd, .id = try block.charIdentity(fd) };
@@ -69,13 +69,13 @@ pub const Boot = struct {
     }
 };
 
-fn deviceGeometry(fd: c_int, sec: u32, kind: BootKind) !block.Geometry {
+fn deviceGeometry(fd: c_int, path: []const u8, sec: u32, kind: BootKind, exclusive: bool, deadline: u64) !block.Geometry {
     if (kind == .live) {
-        const g = try block.lockBlockDevice(fd);
+        const g = try block.lockBlockDeviceMode(fd, path, exclusive, deadline);
         if (g.sector != sec) return error.MixedSectorSizes;
         return g;
     }
-    try block.lockRegularImage(fd);
+    try block.lockRegularImageMode(fd, path, exclusive, deadline);
     return block.geometry(fd, sec);
 }
 
@@ -207,11 +207,12 @@ fn applyOperation(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []
     }
     var regions: List = .empty;
     defer freeRegions(&regions);
+    const deadline = try block.lockDeadline();
     for (paths, 0..) |path, index| {
-        const fd = block.open(path, 2 | block.o_nofollow);
+        const fd = block.open(path, (if (prepare_only) @as(c_int, 0) else 2) | block.o_nofollow);
         if (fd < 0) return error.OpenFailed;
         errdefer _ = block.close(fd);
-        const geo = try deviceGeometry(fd, sec, boot.kind);
+        const geo = try deviceGeometry(fd, std.mem.span(path), sec, boot.kind, !prepare_only, deadline);
         const info = try gpt.inspectFd(a, fd, geo);
         errdefer info.deinit(a);
         if (info.health() != .healthy) return error.GptNeedsAttention;
@@ -365,7 +366,8 @@ pub fn rollbackWithBoot(journal: [*:0]const u8, paths: []const [*:0]const u8, ba
     const jf = block.open(journal, 0 | block.o_nofollow);
     if (jf < 0) return error.OpenFailed;
     defer _ = block.close(jf);
-    try block.lockRegularImage(jf);
+    const deadline = try block.lockDeadline();
+    try block.lockRegularImageMode(jf, std.mem.span(journal), !check_only, deadline);
     const size = (try block.geometry(jf, 512)).size;
     if (size < 52 or size > max_journal + 32) return error.BadJournal;
     const buf = try a.alloc(u8, @intCast(size));
@@ -400,7 +402,7 @@ pub fn rollbackWithBoot(journal: [*:0]const u8, paths: []const [*:0]const u8, ba
         const expected_size = try reader.int(u64);
         const guid = (try reader.take(16))[0..16].*;
         const id = try reader.take(16);
-        const fd = block.open(path, 2 | block.o_nofollow);
+        const fd = block.open(path, (if (check_only) @as(c_int, 0) else 2) | block.o_nofollow);
         if (fd < 0) return error.OpenFailed;
         errdefer _ = block.close(fd);
         const geo = try deviceGeometry(fd, sec, boot.kind);

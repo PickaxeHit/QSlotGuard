@@ -70,6 +70,63 @@ pub const o_directory: c_int = switch (@import("builtin").target.cpu.arch) { .aa
 pub const o_nofollow: c_int = switch (@import("builtin").target.cpu.arch) { .aarch64 => 0x8000, .x86_64 => 0x20000, else => @compileError("unsupported open flags") };
 extern "c" fn syscall(number: c_long, ...) c_long;
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+extern "c" fn __errno_location() *c_int;
+const Timespec = extern struct { sec: i64, nsec: i64 };
+extern "c" fn clock_gettime(clock: c_int, ts: *Timespec) c_int;
+extern "c" fn clock_nanosleep(clock: c_int, flags: c_int, request: *const Timespec, remain: ?*Timespec) c_int;
+
+const ns_per_second: u64 = 1_000_000_000;
+pub const lock_timeout_ns: u64 = 10 * ns_per_second;
+const lock_interval_ns: u64 = 100_000_000;
+
+fn monotonicNs() !u64 {
+    var ts: Timespec = undefined;
+    if (clock_gettime(1, &ts) != 0) return error.MonotonicClockFailed;
+    return @as(u64, @intCast(ts.sec)) * ns_per_second + @as(u64, @intCast(ts.nsec));
+}
+
+pub fn lockDeadline() !u64 { return (try monotonicNs()) + lock_timeout_ns; }
+
+fn lockMessage(path: []const u8, comptime fmt: []const u8, args: anytype) void {
+    output(2, "qsg: ");
+    output(2, path);
+    output(2, ": ");
+    var buf: [256]u8 = undefined;
+    output(2, std.fmt.bufPrint(&buf, fmt, args) catch return);
+}
+
+// Linux LP64: LOCK_SH=1, LOCK_EX=2, LOCK_NB=4;
+// EAGAIN/EWOULDBLOCK=11, EINTR=4 on both supported architectures.
+// Use a shared absolute monotonic deadline across a transaction's LU set.
+pub fn lockWithDeadline(fd: c_int, path: []const u8, exclusive: bool, deadline: u64) !void {
+    const mode: c_int = (if (exclusive) @as(c_int, 2) else 1) | 4;
+    var reported = false;
+    while (true) {
+        if (flock(fd, mode) == 0) return;
+        const errno = __errno_location().*;
+        if (errno != 11 and errno != 4) {
+            lockMessage(path, "flock failed (errno={d})\n", .{errno});
+            return error.LockFailed;
+        }
+        const now = try monotonicNs();
+        if (now >= deadline) {
+            lockMessage(path, "lock acquisition timed out (errno={d})\n", .{errno});
+            return error.LockTimeout;
+        }
+        if (!reported and errno == 11) {
+            lockMessage(path, "lock busy (errno={d}); retrying\n", .{errno});
+            reported = true;
+        }
+        const wake = @min(deadline, now + lock_interval_ns);
+        const ts: Timespec = .{ .sec = @intCast(wake / ns_per_second), .nsec = @intCast(wake % ns_per_second) };
+        const sleep_error = clock_nanosleep(1, 1, &ts, null); // CLOCK_MONOTONIC, TIMER_ABSTIME
+        if (sleep_error != 0 and sleep_error != 4) {
+            lockMessage(path, "lock retry sleep failed (errno={d})\n", .{sleep_error});
+            return error.LockRetrySleepFailed;
+        }
+    }
+}
+
 extern "c" fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: i64) isize;
 extern "c" fn fsync(fd: c_int) c_int;
 
@@ -108,6 +165,11 @@ pub fn imageIdentity(fd: c_int) ![16]u8 {
 pub fn lockRegularImage(fd: c_int) !void {
     _ = try statImage(fd);
     if (flock(fd, 2 | 4) != 0) return error.ImageLocked;
+}
+
+pub fn lockRegularImageMode(fd: c_int, path: []const u8, exclusive: bool, deadline: u64) !void {
+    _ = try statImage(fd);
+    try lockWithDeadline(fd, path, exclusive, deadline);
 }
 
 pub fn syncParent(path: [*:0]const u8) !void {
@@ -168,10 +230,14 @@ pub fn checkBlockWritable(fd: c_int) !Geometry {
 }
 
 pub fn lockBlockDevice(fd: c_int) !Geometry {
-    const g = try checkBlockWritable(fd);
-    // Advisory coordination among qsg instances; not a kernel-wide exclusive claim.
-    if (flock(fd, 2 | 4) != 0) return error.BlockDeviceLocked;
-    return g;
+    return lockBlockDeviceMode(fd, "block device", true, try lockDeadline());
+}
+
+pub fn lockBlockDeviceMode(fd: c_int, path: []const u8, exclusive: bool, deadline: u64) !Geometry {
+    _ = try blockGeometry(fd);
+    // Advisory coordination with other flock users, including udev.
+    try lockWithDeadline(fd, path, exclusive, deadline);
+    return if (exclusive) checkBlockWritable(fd) else blockGeometry(fd);
 }
 
 pub fn checkMetadataRange(g: Geometry, first: u64, last: u64, off: u64, len: usize) !void {

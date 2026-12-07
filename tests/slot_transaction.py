@@ -258,3 +258,49 @@ for sec in (512,4096):
         assert [p.read_bytes() for p in paths] == before
         assert boot.read_bytes() == b"2"
         print(f"PASS {sec} mark current slot, preserve metadata, idempotence and rollback")
+
+# Real flock contention on temporary regular images uses the same acquisition
+# helper as UFS. Hold the second LU so preflight has already locked the first.
+import fcntl
+import time
+with tempfile.TemporaryDirectory(prefix="qsg-lock-") as td:
+    root = pathlib.Path(td)
+    paths,orig = fixtures(root,512)
+    journal = root/"retry.qsg"
+    with paths[1].open("rb") as holder:
+        fcntl.flock(holder, fcntl.LOCK_SH)
+        start = time.monotonic()
+        proc = subprocess.Popen([BIN,"switch-images","b","--sector-size","512","--journal",str(journal),*map(str,paths)],
+                                stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            time.sleep(0.5)
+            assert proc.poll() is None
+            assert not journal.exists()
+            assert [p.read_bytes() for p in paths] == orig
+            fcntl.flock(holder, fcntl.LOCK_UN)
+            out,err = proc.communicate(timeout=15)
+            assert proc.returncode == 0 and "lock busy (errno=11)" in err, (out,err)
+            assert "Image transaction complete" in out
+            assert time.monotonic()-start >= 0.5
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    run("rollback-images",journal,*paths)
+    assert [p.read_bytes() for p in paths] == orig
+    print("PASS lock retry after shared holder releases second LU")
+    journal = root/"timeout.qsg"
+    with paths[1].open("rb") as holder:
+        fcntl.flock(holder, fcntl.LOCK_SH)
+        start = time.monotonic()
+        proc = subprocess.run([BIN,"switch-images","b","--sector-size","512","--journal",str(journal),*map(str,paths)],
+                              capture_output=True,text=True,timeout=16)
+        elapsed = time.monotonic()-start
+        assert proc.returncode == 1 and "LockTimeout" in proc.stderr and str(paths[1]) in proc.stderr, proc.stderr
+        assert 9.5 <= elapsed < 16, elapsed
+        assert not journal.exists()
+        assert [p.read_bytes() for p in paths] == orig
+        # Earlier LU lock released after failure.
+        with paths[0].open("rb") as first:
+            fcntl.flock(first, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print(f"PASS lock timeout without any writes ({elapsed:.2f}s)")
