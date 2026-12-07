@@ -102,32 +102,149 @@ pub fn parseParts(a: Allocator, h: Header, table: []const u8) ![]Part {
     return a.dupe(Part, parts[0..n]);
 }
 
-pub fn load(a: Allocator, path: [*:0]const u8, image_sector: u32) ![]Part {
+pub const Copy = struct {
+    header: Header,
+    raw: [4096]u8,
+    entries: []u8,
+    pub fn deinit(self: Copy, a: Allocator) void { a.free(self.entries); }
+};
+
+pub const Side = struct {
+    copy: ?Copy = null,
+    reason: ?anyerror = null,
+    pub fn deinit(self: Side, a: Allocator) void {
+        if (self.copy) |c| c.deinit(a);
+    }
+};
+
+pub const Health = enum { healthy, primary_bad, backup_bad, both_bad, conflict };
+
+pub const Inspection = struct {
+    primary: Side,
+    backup: Side,
+    geometry: block.Geometry,
+    pub fn deinit(self: Inspection, a: Allocator) void {
+        self.primary.deinit(a);
+        self.backup.deinit(a);
+    }
+    pub fn health(self: Inspection) Health {
+        if (self.primary.copy) |p| {
+            if (self.backup.copy) |b| {
+                return if (copiesAgree(p, b)) .healthy else .conflict;
+            }
+            return .backup_bad;
+        }
+        return if (self.backup.copy != null) .primary_bad else .both_bad;
+    }
+};
+
+fn copiesAgree(p: Copy, b: Copy) bool {
+    const x = p.header;
+    const y = b.header;
+    const size = le(u32, &p.raw, 12);
+    return x.first == y.first and x.last == y.last and x.count == y.count and
+        x.stride == y.stride and x.entries_crc == y.entries_crc and
+        size == le(u32, &b.raw, 12) and
+        std.mem.eql(u8, &x.disk_guid, &y.disk_guid) and
+        std.mem.eql(u8, p.raw[92..size], b.raw[92..size]) and
+        std.mem.eql(u8, p.entries, b.entries);
+}
+
+fn readCopy(a: Allocator, fd: c_int, g: block.Geometry, lba: u64) !Copy {
+    var raw: [4096]u8 = @splat(0);
+    try block.readAllAt(fd, raw[0..g.sector], lba * g.sector);
+    const h = try parseHeader(raw[0..g.sector], lba, g.size / g.sector);
+    const entries = try a.alloc(u8, @as(usize, h.count) * h.stride);
+    errdefer a.free(entries);
+    try block.readAllAt(fd, entries, h.table * g.sector);
+    const parts = try parseParts(a, h, entries);
+    a.free(parts);
+    return .{ .header = h, .raw = raw, .entries = entries };
+}
+
+fn readSide(a: Allocator, fd: c_int, g: block.Geometry, lba: u64) !Side {
+    const c = readCopy(a, fd, g, lba) catch |err| switch (err) {
+        // I/O failures, unsupported formats and semantic policy failures are
+        // not proof that a copy is corrupt; do not authorize recovery from them.
+        error.BadSignature, error.BadHeaderCrc, error.BadEntriesCrc,
+        error.BadHeaderSize, error.InvalidGeometry => return .{ .reason = err },
+        else => return err,
+    };
+    return .{ .copy = c };
+}
+
+pub fn inspectFd(a: Allocator, fd: c_int, g: block.Geometry) !Inspection {
+    if (g.sector != 512 and g.sector != 4096) return error.UnsupportedSectorSize;
+    if (g.size % g.sector != 0 or g.size / g.sector < 6) return error.InvalidGeometry;
+    const p = try readSide(a, fd, g, 1);
+    errdefer p.deinit(a);
+    const b = try readSide(a, fd, g, g.size / g.sector - 1);
+    return .{ .primary = p, .backup = b, .geometry = g };
+}
+
+pub fn inspect(a: Allocator, path: [*:0]const u8, image_sector: u32) !Inspection {
     const fd = block.open(path, 0);
     if (fd < 0) return error.OpenFailed;
     defer _ = block.close(fd);
-    const g = try block.geometry(fd, image_sector);
+    return inspectFd(a, fd, try block.geometry(fd, image_sector));
+}
+
+pub const Recovery = struct {
+    header: [4096]u8,
+    header_lba: u64,
+    table_lba: u64,
+    entries: []const u8,
+};
+
+// Reconstruct a missing copy using only a fully validated source.
+// The returned entries borrow the source allocation.
+pub fn rebuild(source: Copy, g: block.Geometry, primary: bool) !Recovery {
     const sec: u64 = g.sector;
+    if (sec != 512 and sec != 4096) return error.UnsupportedSectorSize;
     if (g.size % sec != 0 or g.size / sec < 6) return error.InvalidGeometry;
     const sectors = g.size / sec;
-    var pbuf: [4096]u8 = undefined;
-    var bbuf: [4096]u8 = undefined;
-    try block.readAllAt(fd, pbuf[0..g.sector], sec);
-    try block.readAllAt(fd, bbuf[0..g.sector], (sectors - 1) * sec);
-    const p = try parseHeader(pbuf[0..g.sector], 1, sectors);
-    const b = try parseHeader(bbuf[0..g.sector], sectors - 1, sectors);
-    if (p.first != b.first or p.last != b.last or p.count != b.count or
-        p.stride != b.stride or p.entries_crc != b.entries_crc or
-        !std.mem.eql(u8, &p.disk_guid, &b.disk_guid)) return error.HeaderMismatch;
-    const len = @as(usize, p.count) * p.stride;
-    const pt = try a.alloc(u8, len);
-    defer a.free(pt);
-    const bt = try a.alloc(u8, len);
-    defer a.free(bt);
-    try block.readAllAt(fd, pt, p.table * sec);
-    try block.readAllAt(fd, bt, b.table * sec);
-    if (!std.mem.eql(u8, pt, bt)) return error.EntryMismatch;
-    return parseParts(a, p, pt);
+    var raw = source.raw;
+    if (le(u32, &raw, 12) != 92) return error.UnsupportedHeaderExtension;
+    const source_lba: u64 = if (primary) sectors - 1 else 1;
+    const h = try parseHeader(raw[0..g.sector], source_lba, sectors);
+    if (source.entries.len != @as(usize, h.count) * h.stride or crc(source.entries) != h.entries_crc)
+        return error.BadEntriesCrc;
+    const span = (@as(u64, source.entries.len) + sec - 1) / sec;
+    if (span >= sectors - 1) return error.InvalidGeometry;
+    const header_lba: u64 = if (primary) 1 else sectors - 1;
+    const table_lba: u64 = if (primary) 2 else sectors - 1 - span;
+    put(u64, &raw, 24, header_lba);
+    put(u64, &raw, 32, source_lba);
+    put(u64, &raw, 72, table_lba);
+    put(u32, &raw, 16, 0);
+    put(u32, &raw, 16, crc(raw[0..92]));
+    _ = try parseHeader(raw[0..g.sector], header_lba, sectors);
+    return .{ .header = raw, .header_lba = header_lba, .table_lba = table_lba, .entries = source.entries };
+}
+
+pub fn recovery(i_: Inspection) !?Recovery {
+    return switch (i_.health()) {
+        .healthy => null,
+        .primary_bad => try rebuild(i_.backup.copy.?, i_.geometry, true),
+        .backup_bad => try rebuild(i_.primary.copy.?, i_.geometry, false),
+        .both_bad => error.NoValidGpt,
+        .conflict => error.ConflictingGptCopies,
+    };
+}
+
+pub fn load(a: Allocator, path: [*:0]const u8, image_sector: u32) ![]Part {
+    const i_ = try inspect(a, path, image_sector);
+    defer i_.deinit(a);
+    switch (i_.health()) {
+        .healthy => {
+            const p = i_.primary.copy.?;
+            return parseParts(a, p.header, p.entries);
+        },
+        .primary_bad => return error.PrimaryGptInvalid,
+        .backup_bad => return error.BackupGptInvalid,
+        .both_bad => return error.NoValidGpt,
+        .conflict => return error.ConflictingGptCopies,
+    }
 }
 
 pub fn printGuid(g: Guid) void {

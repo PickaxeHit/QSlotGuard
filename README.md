@@ -17,6 +17,7 @@ Requires Zig 0.17.1. No Meson/CMake.
     qsg discover
     sudo qsg status
     sudo qsg verify
+    sudo qsg repair
     sudo qsg ufs
     sudo qsg set-active b
     sudo qsg mark-successful
@@ -27,7 +28,9 @@ GPT validation checks both headers, CRCs, entry arrays, geometry, and partition 
 
 The UFS command reads bBootLunEn via SG_IO v4, without invoking external utilities. No ABL runtime service or qbootctl dependency.
 
-No production writes or automatic boot services are provided in this milestone. Future write support needs OEM GPT/UFS before-after captures and fault-injection testing.
+No block-device writes or automatic boot services are provided in this milestone. `qsg repair` independently validates both GPTs and reports healthy, single-copy corruption, double corruption, or conflict. Single-copy recovery computes a canonical destination outside the usable area and reconstructs the header CRC. Both valid but differing copies are never resolved automatically. I/O failures and unsupported formats are not treated as corruption.
+
+For explicitly selected regular test images, `qsg repair-image --sector-size 4096 disk.img` repairs only a single invalid GPT copy. It locks the file, writes entries and syncs before writing and syncing the header, and independently revalidates both copies. It rejects block devices; use only on disposable images. A healthy image is unchanged. No automatic repair is invoked by set-active or mark-successful. Future write support needs OEM GPT/UFS before-after captures and fault-injection testing.
 
 ## References
 
@@ -46,3 +49,5 @@ The following proposals are useful references for evaluating the read-only plann
 - [qbootctl #12](https://github.com/linux-msm/qbootctl/pull/12): validate both GPT copies, safe geometry, pre-resolve paths, and avoid interrupted updates.
 
 Before enabling any live write, compare OEM before/after metadata on the specific platform. Keep boot selection, GUID identity, and attribute interpretation separate. A valid CRC is not sufficient to establish correct OEM policy.
+
+Run GPT recovery integration tests with `python3 tests/gpt_repair.py zig-out/bin/qsg`. Fixtures use disposable regular files and exercise both sector sizes, single-header and entry corruption, illegal backup layout, double corruption, valid-but-conflicting copies, unsupported formats, and non-regular target rejection. Successful recovery must reproduce the original image byte for byte.
