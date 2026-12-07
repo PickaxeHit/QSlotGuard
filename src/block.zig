@@ -65,6 +65,9 @@ pub fn geometry(fd: c_int, image_sector: u32) !Geometry {
     return .{ .sector = image_sector, .size = @intCast(end) };
 }
 
+// Linux arm64 uses different open flag bits than x86_64.
+pub const o_directory: c_int = switch (@import("builtin").target.cpu.arch) { .aarch64 => 0x4000, .x86_64 => 0x10000, else => @compileError("unsupported open flags") };
+pub const o_nofollow: c_int = switch (@import("builtin").target.cpu.arch) { .aarch64 => 0x8000, .x86_64 => 0x20000, else => @compileError("unsupported open flags") };
 extern "c" fn syscall(number: c_long, ...) c_long;
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 extern "c" fn pwrite(fd: c_int, buf: [*]const u8, len: usize, offset: i64) isize;
@@ -109,7 +112,7 @@ pub fn syncParent(path: [*:0]const u8) !void {
     const dir = if (index) |i| (if (i == 0) "/" else p[0..i]) else ".";
     const z = try std.heap.c_allocator.dupeSentinel(u8, dir, 0);
     defer std.heap.c_allocator.free(z);
-    const fd = open(z.ptr, 0 | 0x10000);
+    const fd = open(z.ptr, o_directory);
     if (fd < 0) return error.OpenParentFailed;
     defer _ = close(fd);
     try syncImage(fd);

@@ -168,5 +168,8 @@ for sec in (512,4096):
         assert paths[0].read_bytes() == orig[0] and paths[1].read_bytes() == data
         assert not (root/"preflight.qsg").exists()
         run("switch-images","b","--sector-size",sec,"--journal",root/"device.qsg","/dev/null",rc=1,match="NotRegularImage")
-        print(f"PASS {sec} all-LU preflight and non-regular target rejected")
+        link = root/"symlink.img"
+        link.symlink_to(paths[0])
+        run("switch-images","b","--sector-size",sec,"--journal",root/"symlink.qsg",link,rc=1,match="OpenFailed")
+        print(f"PASS {sec} all-LU preflight and non-regular/symlink targets rejected")
 print("All multi-image transaction tests passed")

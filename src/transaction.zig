@@ -79,7 +79,7 @@ fn persistJournal(path: [*:0]const u8, disks: []const Disk, regions: List, sec: 
     std.crypto.hash.sha2.Sha256.hash(bytes.items, &digest, .{});
     try bytes.appendSlice(a, &digest);
     // Exclusive creation prevents overwriting an existing recovery record.
-    const fd = block.open(path, 2 | 0x40 | 0x80 | 0x20000, @as(c_uint, 0o600));
+    const fd = block.open(path, 2 | 0x40 | 0x80 | block.o_nofollow, @as(c_uint, 0o600));
     if (fd < 0) return error.JournalCreateFailed;
     defer _ = block.close(fd);
     try block.lockRegularImage(fd);
@@ -102,7 +102,7 @@ pub fn apply(target: slot.Slot, sec: u32, journal: [*:0]const u8, paths: []const
     var regions: List = .empty;
     defer freeRegions(&regions);
     for (paths, 0..) |path, index| {
-        const fd = block.open(path, 2 | 0x20000);
+        const fd = block.open(path, 2 | block.o_nofollow);
         if (fd < 0) return error.OpenFailed;
         errdefer _ = block.close(fd);
         try block.lockRegularImage(fd);
@@ -206,7 +206,7 @@ const Reader = struct {
 };
 
 pub fn rollback(journal: [*:0]const u8, paths: []const [*:0]const u8) !void {
-    const jf = block.open(journal, 0 | 0x20000);
+    const jf = block.open(journal, 0 | block.o_nofollow);
     if (jf < 0) return error.OpenFailed;
     defer _ = block.close(jf);
     try block.lockRegularImage(jf);
@@ -233,7 +233,7 @@ pub fn rollback(journal: [*:0]const u8, paths: []const [*:0]const u8) !void {
         const expected_size = try reader.int(u64);
         _ = try reader.take(16); // disk GUID retained in journal; inode identity checked below
         const id = try reader.take(16);
-        const fd = block.open(path, 2 | 0x20000);
+        const fd = block.open(path, 2 | block.o_nofollow);
         if (fd < 0) return error.OpenFailed;
         errdefer _ = block.close(fd);
         try block.lockRegularImage(fd);
