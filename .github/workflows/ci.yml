@@ -1,9 +1,5 @@
 name: CI
-on:
-  push:
-    branches: ['**']
-    tags: ['v*']
-  pull_request:
+on: [push, pull_request]
 permissions:
   contents: read
 jobs:
@@ -59,12 +55,12 @@ jobs:
           file "dist/$NAME"
           readelf -h "dist/$NAME"
           readelf -l "dist/$NAME"
+          headers=$(readelf -l "dist/$NAME")
+          dynamic=$(readelf -d "dist/$NAME")
           if [[ "$LINKAGE" == static ]]; then
-            ! readelf -l "dist/$NAME" | grep -q INTERP
-            ! readelf -d "dist/$NAME" | grep -q NEEDED
+            [[ "$headers" != *INTERP* && "$dynamic" != *NEEDED* ]]
           else
-            readelf -l "dist/$NAME" | grep -q INTERP
-            readelf -d "dist/$NAME" | grep -q NEEDED
+            [[ "$headers" == *INTERP* && "$dynamic" == *NEEDED* ]]
           fi
       - name: Run image tests under QEMU
         env:
@@ -87,7 +83,7 @@ jobs:
           path: dist/qsg-${{ matrix.arch }}-${{ matrix.linkage }}
           if-no-files-found: error
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
