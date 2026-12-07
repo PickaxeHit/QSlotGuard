@@ -21,7 +21,12 @@ const help =
     \\  qsg switch-images a|b --sector-size N --journal FILE [--stop-after N] IMAGE...
     \\  qsg rollback-images JOURNAL IMAGE...
     \\  qsg preflight                    (read-only live backend checks)
-    \\Live write primitives exist; live apply is not yet enabled.
+    \\  qsg switch-images a|b --sector-size N --journal FILE --boot-state FILE [--stop-after N] IMAGE...
+    \\  qsg rollback-images JOURNAL --boot-state FILE IMAGE...
+    \\  qsg set-active a|b --prepare --journal FILE
+    \\  qsg set-active a|b --apply --journal FILE --experimental
+    \\  qsg recover --journal FILE [--apply --experimental]
+    \\Live apply is experimental; OEM policy is not Lenovo-verified.
     \\
 ;
 
@@ -86,8 +91,48 @@ fn run(args: []const [*:0]const u8) !void {
         block.print("Boot LU={d}; read-only preflight complete.\n", .{lun});
         return;
     }
+    if (eq(cmd, "recover")) {
+        if (args.len != 3 and args.len != 5) return error.InvalidArguments;
+        if (!eq(std.mem.span(args[1]), "--journal")) return error.InvalidArguments;
+        const apply = args.len == 5 and eq(std.mem.span(args[3]), "--apply") and eq(std.mem.span(args[4]), "--experimental");
+        if (args.len == 5 and !apply) return error.InvalidArguments;
+        var dev = try discovery.discover(a);
+        defer dev.deinit(a);
+        const paths = try a.alloc([*:0]const u8, dev.disks.items.len);
+        defer a.free(paths);
+        for (dev.disks.items, 0..) |d,i| paths[i] = d.path.ptr;
+        const boot = try transaction.Boot.openLive(dev.bsg.ptr);
+        defer boot.close();
+        return transaction.rollbackWithBoot(args[2], paths, boot, !apply);
+    }
+    if (eq(cmd, "set-active") and args.len >= 3 and (eq(std.mem.span(args[2]), "--prepare") or eq(std.mem.span(args[2]), "--apply"))) {
+        const prepare = eq(std.mem.span(args[2]), "--prepare");
+        if ((prepare and args.len != 5) or (!prepare and args.len != 6)) return error.InvalidArguments;
+        if (!eq(std.mem.span(args[3]), "--journal")) return error.InvalidArguments;
+        if (!prepare and !eq(std.mem.span(args[5]), "--experimental")) return error.InvalidArguments;
+        const name = std.mem.span(args[1]);
+        const target: slot.Slot = if (eq(name,"a")) .a else if (eq(name,"b")) .b else return error.InvalidArguments;
+        var dev = try discovery.discover(a);
+        defer dev.deinit(a);
+        const paths = try a.alloc([*:0]const u8, dev.disks.items.len);
+        defer a.free(paths);
+        for (dev.disks.items, 0..) |d,i| paths[i] = d.path.ptr;
+        const fd = block.open(paths[0], 0 | block.o_nofollow);
+        if (fd < 0) return error.OpenFailed;
+        defer _ = block.close(fd);
+        const geo = try block.blockGeometry(fd);
+        const boot = try transaction.Boot.openLive(dev.bsg.ptr);
+        defer boot.close();
+        return transaction.applyWithBoot(target, geo.sector, args[4], paths, null, boot, dev.disks.items, prepare);
+    }
     if (eq(cmd, "rollback-images")) {
         if (args.len < 3) return error.InvalidArguments;
+        if (eq(std.mem.span(args[2]), "--boot-state")) {
+            if (args.len < 5) return error.InvalidArguments;
+            const boot = try transaction.Boot.openSimulated(args[3]);
+            defer boot.close();
+            return transaction.rollbackWithBoot(args[1], args[4..], boot, false);
+        }
         return transaction.rollback(args[1], args[2..]);
     }
     if (eq(cmd, "switch-images")) {
@@ -98,12 +143,19 @@ fn run(args: []const [*:0]const u8) !void {
         const sec = try std.fmt.parseInt(u32, std.mem.span(args[3]), 10);
         var first: usize = 6;
         var stop: ?usize = null;
-        if (eq(std.mem.span(args[first]), "--stop-after")) {
-            if (args.len < 9) return error.InvalidArguments;
-            stop = try std.fmt.parseInt(usize, std.mem.span(args[7]), 10);
-            first = 8;
+        var boot: transaction.Boot = .{};
+        defer boot.close();
+        if (eq(std.mem.span(args[first]), "--boot-state")) {
+            if (args.len < first+3) return error.InvalidArguments;
+            boot = try transaction.Boot.openSimulated(args[first+1]);
+            first += 2;
         }
-        return transaction.apply(target, sec, args[5], args[first..], stop);
+        if (eq(std.mem.span(args[first]), "--stop-after")) {
+            if (args.len < first+3) return error.InvalidArguments;
+            stop = try std.fmt.parseInt(usize, std.mem.span(args[first+1]), 10);
+            first += 2;
+        }
+        return transaction.applyWithBoot(target, sec, args[5], args[first..], stop, boot, null, false);
     }
     const repair = eq(cmd, "repair");
     const repair_image = eq(cmd, "repair-image");
