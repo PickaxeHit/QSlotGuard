@@ -1,5 +1,7 @@
 # QSlotGuard
 
+Version 0.1.0 · [0BSD license](LICENSE)
+
 QSlotGuard (`qsg`) is a Linux command-line utility for inspecting and managing
 A/B boot-slot metadata on Qualcomm UFS devices. It operates on GPT entries and
 the UFS `bBootLunEn` attribute directly, without qbootctl, Android's boot HAL,
@@ -89,6 +91,7 @@ Boot LU: 1
 | `qsg ufs [BSG_DEVICE]` | Read the UFS Boot LU attribute. |
 | `qsg repair` | Diagnose GPT damage and report a repair candidate; never writes a live device. |
 | `qsg -h\|--help` | Display command help. |
+| `qsg -V\|--version` | Display version. |
 
 ### Options
 

@@ -8,9 +8,12 @@ const transaction = @import("transaction.zig");
 const signals = @import("signals.zig");
 const a = std.heap.c_allocator;
 
+const version = @embedFile("version.txt");
+
 const help =
     \\qsg - Qualcomm slot metadata guard
     \\  qsg                         Show running slot and A/B flags
+    \\  qsg --version               Show version
     \\  qsg -s|set-active [a|b] [-w] [--journal FILE]
     \\  qsg -m|mark-successful [-w] [--journal FILE]
     \\  qsg recover --journal FILE [-w]
@@ -87,6 +90,11 @@ fn dispatch(args: []const [*:0]const u8, writable: bool) !void {
             target = if (mark_live) current else if (current == .a) .b else .a;
         }
         return liveOperation(target.?, mark_live, writable, journal);
+    }
+    if (eq(cmd, "--version") or eq(cmd, "-V")) {
+        if (args.len != 1) return error.InvalidArguments;
+        block.output(1, "qsg " ++ version);
+        return;
     }
     if (eq(cmd, "--help") or eq(cmd, "-h")) { block.output(1, help); return; }
     if (eq(cmd, "current")) {
