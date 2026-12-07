@@ -137,7 +137,7 @@ fn addCopy(regions: *List, disk: usize, c: gpt.Copy, sec: u32, entries: []const 
     gpt.put(u32, &raw, 16, 0);
     gpt.put(u32, &raw, 16, gpt.crc(raw[0..size]));
     try addRegion(regions, disk, c.header.table * sec, c.entries, entries, retain_equal);
-    try addRegion(regions, disk, c.header.current * sec, c.raw[0..sec], raw[0..sec], retain_equal);
+    try addRegion(regions, disk, c.header.current * sec, c.raw[0..@as(usize, @intCast(sec))], raw[0..@as(usize, @intCast(sec))], retain_equal);
 }
 fn persistJournal(path: [*:0]const u8, disks: []const Disk, regions: List, sec: u32, boot: Boot) !c_int {
     var bytes: std.ArrayList(u8) = .empty;
@@ -538,10 +538,10 @@ fn validateRecordedDisk(rs: []const Region, disk: usize, geo: block.Geometry, gu
     for ([_]bool{false,true}) |new| {
         var p: [4096]u8 = @splat(0);
         var b: [4096]u8 = @splat(0);
-        @memcpy(p[0..sec], if (new) rs[3].new else rs[3].old);
-        @memcpy(b[0..sec], if (new) rs[1].new else rs[1].old);
-        const ph = try gpt.parseHeader(p[0..sec], 1, last+1);
-        const bh = try gpt.parseHeader(b[0..sec], last, last+1);
+        @memcpy(p[0..@as(usize, @intCast(sec))], if (new) rs[3].new else rs[3].old);
+        @memcpy(b[0..@as(usize, @intCast(sec))], if (new) rs[1].new else rs[1].old);
+        const ph = try gpt.parseHeader(p[0..@as(usize, @intCast(sec))], 1, last+1);
+        const bh = try gpt.parseHeader(b[0..@as(usize, @intCast(sec))], last, last+1);
         const pe = if (new) rs[2].new else rs[2].old;
         const be = if (new) rs[0].new else rs[0].old;
         if (!eq(&ph.disk_guid, &guid) or !eq(&bh.disk_guid, &guid) or ph.first != bh.first or ph.last != bh.last or
