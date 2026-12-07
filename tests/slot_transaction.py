@@ -258,3 +258,117 @@ for sec in (512,4096):
         assert [p.read_bytes() for p in paths] == before
         assert boot.read_bytes() == b"2"
         print(f"PASS {sec} mark current slot, preserve metadata, idempotence and rollback")
+
+# Real flock contention on temporary regular images uses the same acquisition
+# helper as UFS. Hold the second LU so preflight has already locked the first.
+import fcntl
+import time
+with tempfile.TemporaryDirectory(prefix="qsg-lock-") as td:
+    root = pathlib.Path(td)
+    paths,orig = fixtures(root,512)
+    journal = root/"retry.qsg"
+    with paths[1].open("rb") as holder:
+        fcntl.flock(holder, fcntl.LOCK_SH)
+        start = time.monotonic()
+        proc = subprocess.Popen([BIN,"switch-images","b","--sector-size","512","--journal",str(journal),*map(str,paths)],
+                                stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            time.sleep(0.5)
+            assert proc.poll() is None
+            assert not journal.exists()
+            assert [p.read_bytes() for p in paths] == orig
+            fcntl.flock(holder, fcntl.LOCK_UN)
+            out,err = proc.communicate(timeout=15)
+            assert proc.returncode == 0 and "lock busy (errno=11)" in err, (out,err)
+            assert "Image transaction complete" in out
+            assert time.monotonic()-start >= 0.5
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    run("rollback-images",journal,*paths)
+    assert [p.read_bytes() for p in paths] == orig
+    print("PASS lock retry after shared holder releases second LU")
+    journal = root/"timeout.qsg"
+    with paths[1].open("rb") as holder:
+        fcntl.flock(holder, fcntl.LOCK_SH)
+        start = time.monotonic()
+        proc = subprocess.run([BIN,"switch-images","b","--sector-size","512","--journal",str(journal),*map(str,paths)],
+                              capture_output=True,text=True,timeout=16)
+        elapsed = time.monotonic()-start
+        assert proc.returncode == 1 and "LockTimeout" in proc.stderr and str(paths[1]) in proc.stderr, proc.stderr
+        assert 9.5 <= elapsed < 16, elapsed
+        assert not journal.exists()
+        assert [p.read_bytes() for p in paths] == orig
+        # Earlier LU lock released after failure.
+        with paths[0].open("rb") as first:
+            fcntl.flock(first, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print(f"PASS lock timeout without any writes ({elapsed:.2f}s)")
+
+# Deliver actual termination signals after the first successful metadata
+# pwrite, rather than racing a very fast transaction from another process.
+import os
+import signal
+import shutil
+with tempfile.TemporaryDirectory(prefix="qsg-signal-") as td:
+    root = pathlib.Path(td)
+    hook = root/"signal_inject.so"
+    source = pathlib.Path(__file__).with_name("signal_inject.c")
+    cc = shutil.which("cc")
+    zig = shutil.which("zig") or str(pathlib.Path.home()/".local/bin/zig")
+    compiler = [cc] if cc else [zig,"cc"]
+    subprocess.run([*compiler,"-shared","-fPIC","-O2",str(source),"-o",str(hook),"-ldl"],check=True)
+    paths,orig = fixtures(root,512)
+    boot = root/"boot-lun"
+    boot.write_bytes(b"1")
+    def combined_args(journal):
+        return ["switch-images","b","--sector-size","512","--journal",journal,"--boot-state",boot,*paths]
+    def rollback_args(journal):
+        return ["rollback-images",journal,"--boot-state",boot,*paths]
+    def inject(args, sig):
+        env = dict(os.environ, LD_PRELOAD=str(hook), QSG_TEST_SIGNAL_IMAGE=str(paths[0]), QSG_TEST_SIGNAL=str(int(sig)))
+        p = subprocess.run([BIN,*map(str,args)],env=env,capture_output=True,text=True,timeout=20)
+        assert p.returncode == -int(sig), (p.returncode,p.stdout,p.stderr)
+        assert "TEST_SIGNAL_PENDING_AFTER_PWRITE" in p.stderr, p.stderr
+        return p.stdout
+    # Obtain reference bytes from an ordinary transaction, then restore.
+    baseline = root/"baseline.qsg"
+    run(*combined_args(baseline))
+    target = [p.read_bytes() for p in paths]
+    run(*rollback_args(baseline))
+    for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP,signal.SIGQUIT,signal.SIGPIPE):
+        journal = root/f"signal-{int(sig)}.qsg"
+        assert "GPT and Boot LU transaction complete" in inject(combined_args(journal),sig)
+        assert [p.read_bytes() for p in paths] == target
+        assert boot.read_bytes() == b"2"
+        assert "GPT and Boot LU rollback complete" in inject(rollback_args(journal),sig)
+        assert [p.read_bytes() for p in paths] == orig
+        assert boot.read_bytes() == b"1"
+        print(f"PASS {sig.name} pending until switch and rollback finish")
+    journal = root/"before-commit.qsg"
+    with paths[1].open("rb") as holder:
+        fcntl.flock(holder, fcntl.LOCK_SH)
+        p = subprocess.Popen([BIN,*map(str,combined_args(journal))],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            time.sleep(0.5)
+            p.terminate()
+            p.communicate(timeout=5)
+            assert p.returncode == -signal.SIGTERM
+            assert not journal.exists()
+            assert [x.read_bytes() for x in paths] == orig
+            assert boot.read_bytes() == b"1"
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+    print("PASS SIGTERM cancels preflight before any writes")
+    journal = root/"mark-switch.qsg"
+    run(*combined_args(journal))
+    mark = root/"mark-signal.qsg"
+    before = merged([p.read_bytes() for p in paths],512)
+    assert "Running slot marked successful" in inject(["mark-image","b","--sector-size","512","--journal",mark,"--boot-state",boot,*paths],signal.SIGTERM)
+    p = before["boot_b"]
+    before["boot_b"] = (p[0],p[1] | (1<<54),*p[2:])
+    assert merged([p.read_bytes() for p in paths],512) == before
+    assert boot.read_bytes() == b"2"
+    print("PASS SIGTERM pending until mark finishes")
