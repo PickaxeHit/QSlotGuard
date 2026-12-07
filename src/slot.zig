@@ -2,11 +2,16 @@ const std = @import("std");
 const gpt = @import("gpt.zig");
 const block = @import("block.zig");
 pub const Slot = enum { a, b };
-pub const Mode = enum { same, placeholder, distinct, invalid, xbl };
+pub const Mode = enum { same, placeholder, distinct, invalid, boot_lu };
 pub const Pair = struct { a: gpt.Part, b: gpt.Part };
 
 pub fn mode(p: Pair) Mode {
-    if (std.mem.startsWith(u8, p.a.label(), "xbl")) return .xbl;
+    const al = p.a.boot_lun orelse 0;
+    const bl = p.b.boot_lun orelse 0;
+    if (al != 0 or bl != 0) {
+        if (al == 1 and bl == 2) return .boot_lu;
+        return .invalid;
+    }
     const ai = std.mem.eql(u8, &p.a.guid, &gpt.inactive_guid);
     const bi = std.mem.eql(u8, &p.b.guid, &gpt.inactive_guid);
     if (ai and bi) return .invalid;
@@ -17,7 +22,7 @@ pub fn mode(p: Pair) Mode {
 
 pub fn planGuid(p: Pair, target: Slot) ![2]gpt.Guid {
     switch (mode(p)) {
-        .same, .xbl => return .{ p.a.guid, p.b.guid },
+        .same, .boot_lu => return .{ p.a.guid, p.b.guid },
         .invalid, .distinct => return error.UnknownGuidPolicy,
         .placeholder => {
             const real = if (std.mem.eql(u8, &p.a.guid, &gpt.inactive_guid)) p.b.guid else p.a.guid;

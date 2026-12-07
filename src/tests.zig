@@ -48,3 +48,27 @@ test "current slot parsing" {
     try std.testing.expectEqual(@as(?slot.Slot, null), try slot.parseSlot("root=/dev/sda"));
     try std.testing.expectError(error.ConflictingSlotSuffix, slot.parseSlot("androidboot.slot_suffix=_a androidboot.slot_suffix=_b"));
 }
+
+const discovery = @import("discovery.zig");
+
+test "UFS topology boundary excludes other hosts" {
+    const host = try discovery.hostOfBsg("/sys/devices/platform/ufs/host0/ufs-bsg0/bsg/ufs-bsg0", "ufs-bsg0");
+    try std.testing.expectEqualStrings("/sys/devices/platform/ufs/host0", host);
+    try std.testing.expect(discovery.belongs(host, "/sys/devices/platform/ufs/host0/target0:0:0/0:0:0:1"));
+    try std.testing.expect(!discovery.belongs(host, "/sys/devices/platform/ufs/host01/target"));
+    try std.testing.expect(!discovery.belongs(host, "/sys/devices/usb/host0/target"));
+    try std.testing.expectEqual(@as(u8, 2), try discovery.parseBootId("0x02\n"));
+    try std.testing.expectError(error.UnknownBootLun, discovery.parseBootId("3"));
+}
+
+test "boot LU classification depends on topology, not xbl prefix" {
+    var p: gpt.Part = .{ .guid = @splat(1), .unique = @splat(2), .first = 1, .last = 2, .attrs = 0xc4000000000000, .boot_lun = 1 };
+    var q = p;
+    q.boot_lun = 2;
+    try std.testing.expectEqual(slot.Mode.boot_lu, slot.mode(.{ .a = p, .b = q }));
+    q.boot_lun = 0;
+    try std.testing.expectEqual(slot.Mode.invalid, slot.mode(.{ .a = p, .b = q }));
+    p.boot_lun = 0;
+    q.guid = gpt.inactive_guid;
+    try std.testing.expectEqual(slot.Mode.placeholder, slot.mode(.{ .a = p, .b = q }));
+}

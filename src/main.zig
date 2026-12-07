@@ -3,16 +3,18 @@ const block = @import("block.zig");
 const gpt = @import("gpt.zig");
 const slot = @import("slot.zig");
 const ufs = @import("ufs.zig");
+const discovery = @import("discovery.zig");
 const a = std.heap.c_allocator;
 
 const help =
     \\qsg - Qualcomm slot metadata guard (read-only development build)
+    \\  qsg discover
     \\  qsg current
-    \\  qsg status [--sector-size 512|4096] DISK...
-    \\  qsg verify [--sector-size 512|4096] DISK...
-    \\  qsg ufs BSG_DEVICE
-    \\  qsg set-active a|b DISK...       (plan only)
-    \\  qsg mark-successful DISK...      (plan only; alias -m)
+    \\  qsg status [--sector-size 512|4096] [DISK...]
+    \\  qsg verify [--sector-size 512|4096] [DISK...]
+    \\  qsg ufs [BSG_DEVICE]
+    \\  qsg set-active a|b [DISK...]       (plan only)
+    \\  qsg mark-successful [DISK...]      (plan only; alias -m)
     \\No device writes are implemented.
     \\
 ;
@@ -36,9 +38,20 @@ fn run(args: []const [*:0]const u8) !void {
         block.print("{s}\n", .{@tagName(try slot.current())});
         return;
     }
-    if (eq(cmd, "ufs")) {
-        if (args.len != 2) return error.InvalidArguments;
-        block.print("bBootLunEn: {d}\n", .{try ufs.readBootLun(args[1])});
+    if (eq(cmd, "discover") or eq(cmd, "ufs")) {
+        if (eq(cmd, "ufs") and args.len == 2) {
+            block.print("bBootLunEn: {d}\n", .{try ufs.readBootLun(args[1])});
+            return;
+        }
+        if (args.len != 1) return error.InvalidArguments;
+        var dev = try discovery.discover(a);
+        defer dev.deinit(a);
+        if (eq(cmd, "ufs")) {
+            block.print("bBootLunEn: {d}\n", .{try ufs.readBootLun(dev.bsg.ptr)});
+        } else {
+            block.print("UFS host: {s}\nBSG: {s}\n", .{dev.host, dev.bsg});
+            for (dev.disks.items) |d| block.print("{s}: boot_lun_id={d}\n", .{d.path, d.boot_lun});
+        }
         return;
     }
     const active = eq(cmd, "set-active");
@@ -48,7 +61,7 @@ fn run(args: []const [*:0]const u8) !void {
     var start: usize = 1;
     var target: ?slot.Slot = null;
     if (active) {
-        if (args.len < 3) return error.InvalidArguments;
+        if (args.len < 2) return error.InvalidArguments;
         const s = std.mem.span(args[1]);
         target = if (eq(s, "a")) .a else if (eq(s, "b")) .b else return error.InvalidArguments;
         start += 1;
@@ -59,16 +72,23 @@ fn run(args: []const [*:0]const u8) !void {
         sector = try std.fmt.parseInt(u32, std.mem.span(args[start+1]), 10);
         start += 2;
     }
-    if (start >= args.len) return error.NoDisks;
+    var auto_dev: ?discovery.Device = null;
+    defer if (auto_dev) |*dev| dev.deinit(a);
+    if (start == args.len) auto_dev = try discovery.discover(a);
     var all: std.ArrayList(gpt.Part) = .empty;
     defer all.deinit(a);
-    for (args[start..]) |disk| {
+    const count = if (auto_dev) |dev| dev.disks.items.len else args.len - start;
+    for (0..count) |i| {
+        const disk = if (auto_dev) |dev| dev.disks.items[i].path.ptr else args[start + i];
+        const boot_lun: ?u8 = if (auto_dev) |dev| dev.disks.items[i].boot_lun else null;
         const parts = gpt.load(a, disk, sector) catch |err| {
             block.print("{s}: {s}\n", .{std.mem.span(disk), @errorName(err)});
             return err;
         };
         defer a.free(parts);
-        for (parts) |p| {
+        for (parts) |part| {
+            var p = part;
+            p.boot_lun = boot_lun;
             for (all.items) |q| {
                 if (p.len != 0 and eq(p.label(), q.label())) return error.DuplicateLabel;
                 if (eq(&p.unique, &q.unique)) return error.DuplicateUniqueGuid;
@@ -104,18 +124,33 @@ fn run(args: []const [*:0]const u8) !void {
         if (!is_a) continue;
         const pair: slot.Pair = .{ .a = p, .b = other.? };
         const m = slot.mode(pair);
-        block.print("pair {s}: {s}; active a={} b={}\n", .{name[0..name.len-2], @tagName(m), p.active(), pair.b.active()});
-        if (m == .invalid or m == .distinct) warnings += 1;
+        const base = name[0..name.len-2];
+        if (m == .boot_lu) {
+            block.print("pair {s}: boot_lu; attrs a=0x{x:0>16} b=0x{x:0>16} (not ordinary slot flags)\n", .{base, p.attrs, pair.b.attrs});
+            continue;
+        }
+        block.print("pair {s}: {s}; active a={} b={}\n", .{base, @tagName(m), p.active(), pair.b.active()});
+        if (m == .invalid) { warnings += 1; continue; }
+        if (m == .distinct) {
+            block.output(1, "  distinct GUIDs: preserve; OEM policy not verified\n");
+            if (active or mark) warnings += 1;
+            continue;
+        }
         if (m == .placeholder and (p.active() == pair.b.active() or
             p.active() == eq(&p.guid, &gpt.inactive_guid))) {
             block.print("  WARNING: GUID/Active mismatch (OEM policy not assumed)\n", .{});
             warnings += 1;
+            continue;
         }
         if (active) {
             const guids = slot.planGuid(pair, target.?) catch continue;
             if (!eq(&guids[0], &p.guid)) block.print("  candidate: move specialized GUID to {s}\n", .{@tagName(target.?)});
-        } else if (mark and m != .xbl) {
+        } else if (mark) {
+            // Only the boot pair is a candidate here; other per-partition flags
+            // need OEM differential evidence. Never infer flags from a name alone.
+            if (!eq(base, "boot") or p.boot_lun == null or pair.b.boot_lun == null) continue;
             const selected = if (target.? == .a) p else pair.b;
+            if (!selected.active()) { warnings += 1; continue; }
             const next = slot.markSuccessful(selected.attrs) catch {
                 block.print("  WARNING: unbootable {s}; refuse marking\n", .{selected.label()});
                 warnings += 1;

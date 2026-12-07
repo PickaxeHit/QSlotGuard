@@ -59,6 +59,8 @@ pub const Part = struct {
     first: u64,
     last: u64,
     attrs: u64,
+    // null for explicit disk/image inputs without verified UFS topology.
+    boot_lun: ?u8 = null,
     pub fn label(p: *const Part) []const u8 { return p.name[0..p.len]; }
     pub fn active(p: Part) bool { return p.attrs & (@as(u64, 1) << 50) != 0; }
     pub fn successful(p: Part) bool { return p.attrs & (@as(u64, 1) << 54) != 0; }
